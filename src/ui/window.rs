@@ -1,11 +1,50 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk4::{gdk, gio, glib, subclass::prelude::*};
 use libadwaita as adw;
 
-use crate::ui::install_model::build_path_inspection_draft;
+use crate::LooseleafError;
+use crate::app_service::inspect::{StagedInspection, inspect_package};
+use crate::app_service::install::{InstallOutcome, InstallProgress, execute_install};
+use crate::core::heuristics::path_display_name;
+use crate::core::types::AppManifest;
+use crate::extract::CancelToken;
+use crate::platform::cli::ensure_cli_target_available;
+use crate::platform::fs_ops::remove_any_path;
+use crate::platform::paths::LooseleafPaths;
+use crate::ui::install_model::{InstallDialogStage, InstallRequest};
 use crate::ui::{LibraryViewState, LooseleafInstallDialog};
+
+const APPIMAGE_PATTERNS: &[&str] = &["*.AppImage", "*.appimage"];
+const ARCHIVE_PATTERNS: &[&str] = &[
+    "*.tar.gz",
+    "*.tgz",
+    "*.tar.xz",
+    "*.txz",
+    "*.tar.zst",
+    "*.tzst",
+    "*.tar.bz2",
+    "*.tbz2",
+    "*.zip",
+];
+
+enum InspectWorkerEvent {
+    Progress(String),
+    Finished(Box<Result<StagedInspection, LooseleafError>>),
+}
+
+enum InstallWorkerEvent {
+    Progress(InstallProgress),
+    Finished(Result<InstallOutcome, LooseleafError>),
+}
+
+struct ActiveInstallSession {
+    staging_dir: PathBuf,
+    existing_manifest: Option<AppManifest>,
+}
 
 mod imp {
     use adw::subclass::prelude::*;
@@ -108,31 +147,67 @@ impl LooseleafWindow {
         self.imp().toast_overlay.add_toast(adw::Toast::new(title));
     }
 
-    /// Opens the installation sheet initialized from `path`.
+    /// Opens the installation sheet initialized from `path` using background inspection and install.
     pub fn open_install_dialog_for_path(&self, path: PathBuf) {
-        let dialog = match std::fs::metadata(&path) {
-            Ok(metadata) => {
-                let is_directory = metadata.is_dir();
-                let size_bytes = (!is_directory).then_some(metadata.len());
-                let draft = build_path_inspection_draft(path, is_directory, size_bytes);
-                LooseleafInstallDialog::new(&draft)
-            }
+        let source_label = path_display_name(&path);
+
+        let paths = match LooseleafPaths::from_xdg() {
+            Ok(resolved) => resolved,
             Err(error) => {
-                LooseleafInstallDialog::new_error("Cannot Open Selected Item", &error.to_string())
+                let error_dialog =
+                    LooseleafInstallDialog::new_error("Storage Unavailable", &error.to_string());
+                error_dialog.present(Some(self));
+                return;
             }
         };
+
+        let dialog = LooseleafInstallDialog::new_inspecting(&source_label);
+        let cancel_token = Rc::new(RefCell::new(CancelToken::new()));
+        let active_session: Rc<RefCell<Option<ActiveInstallSession>>> = Rc::new(RefCell::new(None));
+
+        let check_paths = paths.clone();
+        dialog.set_cli_conflict_checker(move |command_name, updating_app_id| {
+            ensure_cli_target_available(&check_paths, updating_app_id, command_name)
+                .err()
+                .map(|err| err.to_string())
+        });
+
+        dialog.connect_cancel(glib::clone!(
+            #[strong]
+            cancel_token,
+            #[strong]
+            active_session,
+            move || {
+                cancel_token.borrow().cancel();
+                if let Some(session) = active_session.borrow_mut().take() {
+                    let _ = remove_any_path(&session.staging_dir);
+                }
+            }
+        ));
+
+        spawn_inspect_worker(&dialog, &paths, path, &cancel_token, &active_session);
 
         dialog.connect_submit(glib::clone!(
             #[weak(rename_to = window)]
             self,
             #[weak]
             dialog,
+            #[strong]
+            cancel_token,
+            #[strong]
+            active_session,
             move |request| {
-                dialog.close();
-                window.show_toast(&format!(
-                    "Prepared install for {}. Install backend is not connected yet.",
-                    request.app_name
-                ));
+                let Some(session) = active_session.borrow_mut().take() else {
+                    dialog.set_stage(InstallDialogStage::Error {
+                        title: "Installation Failed".to_owned(),
+                        detail: "Staged package session is no longer available.".to_owned(),
+                    });
+                    return;
+                };
+
+                let install_cancel = CancelToken::new();
+                *cancel_token.borrow_mut() = install_cancel.clone();
+                spawn_install_worker(&window, &dialog, &paths, request, session, &install_cancel);
             }
         ));
 
@@ -212,36 +287,11 @@ impl LooseleafWindow {
     fn open_file_chooser(&self) {
         let supported_filter = build_pattern_filter(
             "Supported Applications & Archives",
-            &[
-                "*.AppImage",
-                "*.appimage",
-                "*.tar.gz",
-                "*.tgz",
-                "*.tar.xz",
-                "*.txz",
-                "*.tar.zst",
-                "*.tzst",
-                "*.tar.bz2",
-                "*.tbz2",
-                "*.zip",
-            ],
+            &[APPIMAGE_PATTERNS, ARCHIVE_PATTERNS],
         );
-        let appimage_filter = build_pattern_filter("AppImages", &["*.AppImage", "*.appimage"]);
-        let archive_filter = build_pattern_filter(
-            "Archives",
-            &[
-                "*.tar.gz",
-                "*.tgz",
-                "*.tar.xz",
-                "*.txz",
-                "*.tar.zst",
-                "*.tzst",
-                "*.tar.bz2",
-                "*.tbz2",
-                "*.zip",
-            ],
-        );
-        let all_files_filter = build_pattern_filter("All Files", &["*"]);
+        let appimage_filter = build_pattern_filter("AppImages", &[APPIMAGE_PATTERNS]);
+        let archive_filter = build_pattern_filter("Archives", &[ARCHIVE_PATTERNS]);
+        let all_files_filter = build_pattern_filter("All Files", &[&["*"]]);
 
         let filters = gio::ListStore::new::<gtk4::FileFilter>();
         filters.append(&supported_filter);
@@ -262,9 +312,7 @@ impl LooseleafWindow {
             glib::clone!(
                 #[weak(rename_to = window)]
                 self,
-                move |result| {
-                    window.handle_chooser_result(result, "file");
-                }
+                move |result| window.handle_chooser_result(result, "file")
             ),
         );
     }
@@ -281,9 +329,7 @@ impl LooseleafWindow {
             glib::clone!(
                 #[weak(rename_to = window)]
                 self,
-                move |result| {
-                    window.handle_chooser_result(result, "folder");
-                }
+                move |result| window.handle_chooser_result(result, "folder")
             ),
         );
     }
@@ -297,20 +343,160 @@ impl LooseleafWindow {
                     self.show_toast("Only local files or folders can be installed.");
                 }
             }
-            Err(error) => {
-                if !error.matches(gtk4::DialogError::Dismissed) {
-                    self.show_toast(&format!("Could not open {item_kind}: {error}"));
-                }
+            Err(error) if !error.matches(gtk4::DialogError::Dismissed) => {
+                self.show_toast(&format!("Could not open {item_kind}: {error}"));
             }
+            Err(_) => {}
         }
     }
 }
 
-fn build_pattern_filter(name: &str, patterns: &[&str]) -> gtk4::FileFilter {
+fn spawn_inspect_worker(
+    dialog: &LooseleafInstallDialog,
+    paths: &LooseleafPaths,
+    path: PathBuf,
+    cancel_token: &Rc<RefCell<CancelToken>>,
+    active_session: &Rc<RefCell<Option<ActiveInstallSession>>>,
+) {
+    let (inspect_tx, inspect_rx) = async_channel::unbounded::<InspectWorkerEvent>();
+    let worker_paths = paths.clone();
+    let worker_cancel = cancel_token.borrow().clone();
+
+    std::thread::spawn(move || {
+        let result = inspect_package(&worker_paths, &path, &worker_cancel, &|message| {
+            let _ = inspect_tx.send_blocking(InspectWorkerEvent::Progress(message.to_owned()));
+        });
+        let _ = inspect_tx.send_blocking(InspectWorkerEvent::Finished(Box::new(result)));
+    });
+
+    glib::spawn_future_local(glib::clone!(
+        #[weak]
+        dialog,
+        #[strong]
+        cancel_token,
+        #[strong]
+        active_session,
+        async move {
+            while let Ok(event) = inspect_rx.recv().await {
+                match event {
+                    InspectWorkerEvent::Progress(message) => {
+                        if !cancel_token.borrow().is_cancelled() {
+                            dialog.set_stage(InstallDialogStage::Inspecting { message });
+                        }
+                    }
+                    InspectWorkerEvent::Finished(boxed) => {
+                        match *boxed {
+                            Ok(staged) => {
+                                if cancel_token.borrow().is_cancelled() {
+                                    let _ = remove_any_path(&staged.staging_dir);
+                                } else {
+                                    *active_session.borrow_mut() = Some(ActiveInstallSession {
+                                        staging_dir: staged.staging_dir,
+                                        existing_manifest: staged.existing_manifest,
+                                    });
+                                    dialog.apply_inspection_draft(&staged.draft);
+                                }
+                            }
+                            Err(LooseleafError::Cancelled) => {}
+                            Err(error) => {
+                                if !cancel_token.borrow().is_cancelled() {
+                                    dialog.set_stage(InstallDialogStage::Error {
+                                        title: "Cannot Open Selected Item".to_owned(),
+                                        detail: error.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    ));
+}
+
+fn spawn_install_worker(
+    window: &LooseleafWindow,
+    dialog: &LooseleafInstallDialog,
+    paths: &LooseleafPaths,
+    request: InstallRequest,
+    session: ActiveInstallSession,
+    install_cancel: &CancelToken,
+) {
+    dialog.set_stage(InstallDialogStage::Installing {
+        message: "Preparing installation…".to_owned(),
+        fraction: Some(0.05),
+    });
+
+    let (install_tx, install_rx) = async_channel::unbounded::<InstallWorkerEvent>();
+    let worker_paths = paths.clone();
+    let worker_cancel = install_cancel.clone();
+
+    std::thread::spawn(move || {
+        let result = execute_install(
+            &worker_paths,
+            &request,
+            &session.staging_dir,
+            session.existing_manifest.as_ref(),
+            &worker_cancel,
+            &|progress| {
+                let _ = install_tx.send_blocking(InstallWorkerEvent::Progress(progress));
+            },
+        );
+        let _ = install_tx.send_blocking(InstallWorkerEvent::Finished(result));
+    });
+
+    glib::spawn_future_local(glib::clone!(
+        #[weak]
+        window,
+        #[weak]
+        dialog,
+        async move {
+            while let Ok(event) = install_rx.recv().await {
+                match event {
+                    InstallWorkerEvent::Progress(progress) => {
+                        dialog.set_stage(InstallDialogStage::Installing {
+                            message: progress.message,
+                            fraction: progress.fraction,
+                        });
+                    }
+                    InstallWorkerEvent::Finished(Ok(outcome)) => {
+                        dialog.mark_submitted();
+                        dialog.close();
+
+                        let verb = if outcome.was_update {
+                            "Updated"
+                        } else {
+                            "Installed"
+                        };
+                        let toast = match outcome.warning {
+                            Some(warn) => format!("{verb} {} ({warn})", outcome.app_name),
+                            None => format!("{verb} {}", outcome.app_name),
+                        };
+                        window.show_toast(&toast);
+                        break;
+                    }
+                    InstallWorkerEvent::Finished(Err(LooseleafError::Cancelled)) => break,
+                    InstallWorkerEvent::Finished(Err(error)) => {
+                        dialog.set_stage(InstallDialogStage::Error {
+                            title: "Installation Failed".to_owned(),
+                            detail: error.to_string(),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    ));
+}
+
+fn build_pattern_filter(name: &str, groups: &[&[&str]]) -> gtk4::FileFilter {
     let filter = gtk4::FileFilter::new();
     filter.set_name(Some(name));
-    for pattern in patterns {
-        filter.add_pattern(pattern);
+    for patterns in groups {
+        for pattern in *patterns {
+            filter.add_pattern(pattern);
+        }
     }
     filter
 }

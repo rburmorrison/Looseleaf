@@ -2,39 +2,30 @@ use gtk4::{gdk, gio, glib, prelude::*};
 use libadwaita as adw;
 
 use crate::app_info::{APP_ID, STYLE_RESOURCE_PATH};
+use crate::platform::paths::LooseleafPaths;
+use crate::platform::store::sweep_stale_staging;
 use crate::ui::LooseleafWindow;
 
-/// Entry point wrapper around `adw::Application`.
-#[derive(Debug, Clone)]
-pub struct LooseleafApplication {
-    inner: adw::Application,
-}
+/// Builds and runs the Looseleaf GTK4/Libadwaita application until exit.
+#[must_use]
+pub fn run_application() -> glib::ExitCode {
+    let application = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
 
-impl LooseleafApplication {
-    /// Constructs a new Looseleaf application with its actions and activation handler.
-    #[must_use]
-    pub fn new() -> Self {
-        let inner = adw::Application::builder().application_id(APP_ID).build();
+    register_application_actions(&application);
+    application.set_accels_for_action("app.quit", &["<Control>q"]);
+    application.connect_startup(|_| {
+        load_application_css();
+        if let Ok(paths) = LooseleafPaths::from_xdg() {
+            sweep_stale_staging(&paths);
+        }
+    });
+    application.connect_activate(present_main_window);
+    application.connect_open(open_files_in_window);
 
-        register_application_actions(&inner);
-        inner.set_accels_for_action("app.quit", &["<Control>q"]);
-        inner.connect_startup(|_| load_application_css());
-        inner.connect_activate(present_main_window);
-
-        Self { inner }
-    }
-
-    /// Runs the GLib/GTK main loop until the application exits.
-    #[must_use]
-    pub fn run(&self) -> glib::ExitCode {
-        self.inner.run()
-    }
-}
-
-impl Default for LooseleafApplication {
-    fn default() -> Self {
-        Self::new()
-    }
+    application.run()
 }
 
 fn register_application_actions(application: &adw::Application) {
@@ -69,11 +60,28 @@ fn load_application_css() {
 }
 
 fn present_main_window(application: &adw::Application) {
-    if let Some(existing_window) = application.active_window() {
-        existing_window.present();
-        return;
+    let window = ensure_main_window(application);
+    window.present();
+}
+
+fn open_files_in_window(application: &adw::Application, files: &[gio::File], _hint: &str) {
+    let window = ensure_main_window(application);
+    window.present();
+
+    if let Some(path) = files.iter().find_map(gio::File::path) {
+        window.open_install_dialog_for_path(path);
+    } else if !files.is_empty() {
+        window.show_toast("Only local files or folders can be installed.");
+    }
+}
+
+fn ensure_main_window(application: &adw::Application) -> LooseleafWindow {
+    if let Some(existing_window) = application
+        .active_window()
+        .and_then(|win| win.downcast::<LooseleafWindow>().ok())
+    {
+        return existing_window;
     }
 
-    let window = LooseleafWindow::new(application);
-    window.present();
+    LooseleafWindow::new(application)
 }

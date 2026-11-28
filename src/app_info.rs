@@ -5,12 +5,6 @@ use gtk4::{gio, glib};
 /// `FreeDesktop` and D-Bus application identifier.
 pub const APP_ID: &str = "io.github.rburmorrison.Looseleaf";
 
-/// Human-readable application display name.
-pub const APP_NAME: &str = "Looseleaf";
-
-/// `GResource` path prefix matching the application identifier.
-pub const RESOURCE_PREFIX: &str = "/io/github/rburmorrison/Looseleaf";
-
 /// Resource URI path for the main window composite template.
 pub const WINDOW_TEMPLATE_RESOURCE_PATH: &str = "/io/github/rburmorrison/Looseleaf/ui/window.ui";
 

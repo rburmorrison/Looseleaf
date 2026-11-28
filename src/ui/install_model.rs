@@ -1,9 +1,22 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
+
+pub use crate::core::cli_wrapper::is_valid_cli_command;
+pub use crate::core::heuristics::{
+    default_cli_slug, derive_cli_slug, derive_display_name, path_display_name,
+};
 
 const KIBIBYTE: u64 = 1024;
 const MEBIBYTE: u64 = 1024 * KIBIBYTE;
 const GIBIBYTE: u64 = 1024 * MEBIBYTE;
+
+/// Stable tile ID for the currently installed app icon in update mode.
+pub const EXISTING_ICON_ID: &str = "existing";
+/// Stable tile ID for the generic fallback application icon.
+pub const FALLBACK_ICON_ID: &str = "fallback";
+/// Stable tile ID for a user-selected custom icon image.
+pub const CUSTOM_ICON_ID: &str = "custom";
 
 /// Supported input package formats recognized by the installation UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,11 +143,12 @@ impl SourceFileAction {
 }
 
 /// Active presentation stage of the installation dialog.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum InstallDialogStage {
     /// Passive inspection is running before configuration can begin.
     Inspecting { message: String },
     /// Interactive configuration form is active.
+    #[default]
     Configure,
     /// Installation commit is in progress.
     Installing {
@@ -179,25 +193,7 @@ pub enum InstallTargetMode {
     /// Install as a new managed application.
     NewInstall,
     /// Replace the payload of an already-installed application in place.
-    UpdateExisting {
-        /// Existing Looseleaf application identifier slug.
-        app_id: String,
-        /// Existing human-readable display name.
-        display_name: String,
-    },
-}
-
-/// Classification for a discovered or manually chosen executable candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutableCandidateKind {
-    /// Native ELF binary.
-    ElfBinary,
-    /// Shebang script.
-    Script,
-    /// `AppImage` executable.
-    AppImage,
-    /// User-selected file via the file chooser.
-    CustomFile,
+    UpdateExisting(ExistingAppMatch),
 }
 
 /// Candidate executable displayed in the Configure form's Executable dropdown.
@@ -205,8 +201,6 @@ pub enum ExecutableCandidateKind {
 pub struct ExecutableCandidate {
     /// Relative path inside the package root (or full path for an out-of-tree pick).
     pub relative_path: String,
-    /// Classification of this candidate.
-    pub kind: ExecutableCandidateKind,
     /// Display string shown in the dropdown.
     pub display_label: String,
 }
@@ -216,18 +210,8 @@ pub struct ExecutableCandidate {
 pub enum IconSource {
     /// Generic system icon used when no package or custom icon is selected.
     GenericFallback,
-    /// Icon extracted or discovered inside the inspected package.
-    DiscoveredFile {
-        /// Path to the discovered icon image.
-        path: PathBuf,
-        /// Short resolution or format badge (e.g. `SVG`, `256px`).
-        label: String,
-    },
-    /// User-chosen custom icon file on disk.
-    CustomFile {
-        /// Path to the user-selected icon image.
-        path: PathBuf,
-    },
+    /// Icon image file discovered in the package or chosen by the user.
+    File(PathBuf),
 }
 
 /// Selectable icon tile shown in the Icon Picker.
@@ -250,6 +234,35 @@ pub struct EnvironmentVariableEntry {
     pub value: String,
 }
 
+/// Snapshot of editable form fields used to swap between detected defaults and saved updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallFormPreset {
+    /// Display name for the application.
+    pub app_name: String,
+    /// Selected icon tile identifier.
+    pub selected_icon_id: String,
+    /// Selected executable relative path, if any.
+    pub selected_executable: Option<String>,
+    /// `AppImage` payload mode (`SingleFile` or `Unpacked`).
+    pub appimage_mode: AppImagePayloadMode,
+    /// Shell-style launch arguments text.
+    pub launch_arguments_text: String,
+    /// Environment variable rows.
+    pub environment_variables: Vec<EnvironmentVariableEntry>,
+    /// Semicolon-separated categories text.
+    pub categories_text: String,
+    /// `StartupWMClass` override string.
+    pub startup_wm_class: String,
+    /// Whether the application runs inside a terminal.
+    pub run_in_terminal: bool,
+    /// Whether to expose a command in `~/.local/bin`.
+    pub cli_symlink_enabled: bool,
+    /// CLI command name inside `~/.local/bin`.
+    pub cli_symlink_name: String,
+    /// Optional non-blocking notice banner text.
+    pub notice_message: Option<String>,
+}
+
 /// Inspection snapshot used to initialize or refresh `LooseleafInstallDialog`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallInspectionDraft {
@@ -261,28 +274,24 @@ pub struct InstallInspectionDraft {
     pub source_size_bytes: Option<u64>,
     /// Classified package format.
     pub package_kind: InstallPackageKind,
-    /// Suggested application display name.
-    pub suggested_name: String,
+    /// Directory opened when browsing for a custom executable (e.g. staged payload for archives).
+    pub browse_root: PathBuf,
+    /// Whether the "Install Unpacked" toggle is supported for this package.
+    pub supports_unpacked_mode: bool,
+    /// Suggested desktop entry comment/description.
+    pub comment: String,
     /// Ranked executable candidates discovered in the package.
     pub executable_candidates: Vec<ExecutableCandidate>,
-    /// Initially selected executable relative path, if any.
-    pub selected_executable: Option<String>,
     /// Selectable icon candidates, always including at least the generic fallback.
     pub icon_candidates: Vec<IconCandidate>,
-    /// Identifier of the initially selected icon candidate.
-    pub selected_icon_id: String,
     /// Optional match against an already-installed Looseleaf application.
     pub existing_match: Option<ExistingAppMatch>,
-    /// Initial launch arguments text.
-    pub launch_arguments: String,
-    /// Initial semicolon-separated `FreeDesktop` categories.
-    pub categories: String,
-    /// Initial `StartupWMClass` value.
-    pub startup_wm_class: String,
-    /// Whether the application should run inside a terminal.
-    pub run_in_terminal: bool,
-    /// Suggested CLI symlink command name when PATH exposure is enabled.
-    pub default_cli_command: String,
+    /// Detected default editable form fields.
+    pub detected_preset: InstallFormPreset,
+    /// Saved customizations to pre-populate when `existing_match` is active.
+    pub existing_preset: Option<InstallFormPreset>,
+    /// Harvested `FreeDesktop` `MimeType` values.
+    pub mime_types: Vec<String>,
 }
 
 /// Whether an `AppImage` is kept as a single file or unpacked into `payload/`.
@@ -322,66 +331,66 @@ pub struct InstallFormState {
     pub source_size_bytes: Option<u64>,
     /// Classified package format.
     pub package_kind: InstallPackageKind,
+    /// Directory opened when choosing a custom executable.
+    pub browse_root: PathBuf,
+    /// Whether the "Install Unpacked" toggle applies to this package.
+    pub supports_unpacked_mode: bool,
     /// Optional matched existing application.
     pub existing_match: Option<ExistingAppMatch>,
+    /// Freshly detected defaults saved for toggling back to "Install Separately".
+    pub detected_preset: InstallFormPreset,
+    /// Saved customizations from the matched existing app, if any.
+    pub existing_preset: Option<InstallFormPreset>,
     /// Active install target mode (`NewInstall` or `UpdateExisting`).
     pub target_mode: InstallTargetMode,
     /// Available executable candidates in dropdown order.
     pub executable_candidates: Vec<ExecutableCandidate>,
-    /// Currently selected executable path override, if any.
-    pub selected_executable: Option<String>,
     /// Available icon candidates in tile-strip order.
     pub icon_candidates: Vec<IconCandidate>,
-    /// Identifier of the currently selected icon candidate.
-    pub selected_icon_id: String,
-    /// Editable application display name.
-    pub app_name: String,
+    /// Harvested comment/description preserved for `.desktop` and manifest.
+    pub comment: String,
     /// Selected source-file handling action.
     pub source_action: SourceFileAction,
-    /// Whether an `AppImage` should be kept as a single file or extracted into `payload/`.
-    pub appimage_mode: AppImagePayloadMode,
-    /// Raw launch arguments text before shell-style splitting.
-    pub launch_arguments_text: String,
-    /// Configured environment variable rows.
-    pub environment_variables: Vec<EnvironmentVariableEntry>,
-    /// Raw categories text before splitting and deduplication.
-    pub categories_text: String,
-    /// Editable `StartupWMClass` string.
-    pub startup_wm_class: String,
-    /// Whether to set `Terminal=true`.
-    pub run_in_terminal: bool,
-    /// Whether to expose a symlink in `~/.local/bin`.
-    pub cli_symlink_enabled: bool,
-    /// Editable CLI symlink command name.
-    pub cli_symlink_name: String,
+    /// Harvested `MimeType` list preserved for `.desktop` and manifest.
+    pub mime_types: Vec<String>,
+    /// Live collision error reported when `~/.local/bin/<cmd>` is occupied by a foreign file.
+    pub cli_conflict_message: Option<String>,
     /// Tracks whether the user manually customized `cli_symlink_name`.
     pub cli_command_origin: CliCommandOrigin,
+    /// Current editable form fields.
+    pub fields: InstallFormPreset,
 }
 
 impl InstallFormState {
     /// Initializes an editable form state from an inspection draft.
     #[must_use]
     pub fn from_draft(draft: &InstallInspectionDraft) -> Self {
-        let target_mode =
-            draft
-                .existing_match
-                .as_ref()
-                .map_or(InstallTargetMode::NewInstall, |matched| {
-                    InstallTargetMode::UpdateExisting {
-                        app_id: matched.app_id.clone(),
-                        display_name: matched.display_name.clone(),
-                    }
-                });
+        let target_mode = draft.existing_match.clone().map_or(
+            InstallTargetMode::NewInstall,
+            InstallTargetMode::UpdateExisting,
+        );
 
-        let default_cli = if draft.default_cli_command.is_empty() {
-            let derived = derive_cli_slug(&draft.suggested_name);
-            if derived.is_empty() {
-                "app".to_owned()
-            } else {
-                derived
-            }
+        let mut detected_preset = draft.detected_preset.clone();
+        if detected_preset.cli_symlink_name.is_empty() {
+            detected_preset.cli_symlink_name = default_cli_slug(&detected_preset.app_name);
+        }
+
+        let mut fields = draft
+            .existing_match
+            .as_ref()
+            .and(draft.existing_preset.as_ref())
+            .unwrap_or(&detected_preset)
+            .clone();
+        if fields.notice_message.is_none() {
+            fields
+                .notice_message
+                .clone_from(&detected_preset.notice_message);
+        }
+
+        let cli_command_origin = if fields.cli_symlink_name == derive_cli_slug(&fields.app_name) {
+            CliCommandOrigin::AutoDerived
         } else {
-            draft.default_cli_command.clone()
+            CliCommandOrigin::UserEdited
         };
 
         Self {
@@ -389,63 +398,80 @@ impl InstallFormState {
             source_display_name: draft.source_display_name.clone(),
             source_size_bytes: draft.source_size_bytes,
             package_kind: draft.package_kind,
+            browse_root: draft.browse_root.clone(),
+            supports_unpacked_mode: draft.supports_unpacked_mode,
             existing_match: draft.existing_match.clone(),
+            detected_preset,
+            existing_preset: draft.existing_preset.clone(),
             target_mode,
             executable_candidates: draft.executable_candidates.clone(),
-            selected_executable: draft.selected_executable.clone(),
             icon_candidates: draft.icon_candidates.clone(),
-            selected_icon_id: draft.selected_icon_id.clone(),
-            app_name: draft.suggested_name.clone(),
+            comment: draft.comment.clone(),
             source_action: draft.package_kind.default_source_action(),
-            appimage_mode: AppImagePayloadMode::SingleFile,
-            launch_arguments_text: draft.launch_arguments.clone(),
-            environment_variables: Vec::new(),
-            categories_text: draft.categories.clone(),
-            startup_wm_class: draft.startup_wm_class.clone(),
-            run_in_terminal: draft.run_in_terminal,
-            cli_symlink_enabled: true,
-            cli_symlink_name: default_cli,
-            cli_command_origin: CliCommandOrigin::AutoDerived,
+            mime_types: draft.mime_types.clone(),
+            cli_conflict_message: None,
+            cli_command_origin,
+            fields,
         }
     }
 
     /// Updates `app_name` and keeps the suggested CLI command in sync unless customized.
     pub fn set_app_name(&mut self, name: String) {
-        self.app_name = name;
+        self.fields.app_name = name;
 
         if self.cli_command_origin == CliCommandOrigin::AutoDerived {
-            self.cli_symlink_name = derive_cli_slug(&self.app_name);
+            self.fields.cli_symlink_name = derive_cli_slug(&self.fields.app_name);
         }
     }
 
     /// Updates `cli_symlink_name` and records that the user customized it.
     pub fn set_cli_symlink_name(&mut self, command: String) {
-        self.cli_symlink_name = command;
+        self.fields.cli_symlink_name = command;
         self.cli_command_origin = CliCommandOrigin::UserEdited;
     }
 
     /// Toggles between updating the matched app and installing separately when a match exists.
     pub fn toggle_target_mode(&mut self) {
-        let Some(matched) = &self.existing_match else {
+        let Some(matched) = self.existing_match.clone() else {
             return;
         };
 
         self.target_mode = match self.target_mode {
-            InstallTargetMode::NewInstall => InstallTargetMode::UpdateExisting {
-                app_id: matched.app_id.clone(),
-                display_name: matched.display_name.clone(),
-            },
-            InstallTargetMode::UpdateExisting { .. } => InstallTargetMode::NewInstall,
+            InstallTargetMode::NewInstall => {
+                if let Some(preset) = self.existing_preset.clone() {
+                    self.apply_preset(&preset);
+                }
+                InstallTargetMode::UpdateExisting(matched)
+            }
+            InstallTargetMode::UpdateExisting(_) => {
+                let preset = self.detected_preset.clone();
+                self.apply_preset(&preset);
+                InstallTargetMode::NewInstall
+            }
+        };
+    }
+
+    fn apply_preset(&mut self, preset: &InstallFormPreset) {
+        self.fields = preset.clone();
+        if self.fields.notice_message.is_none() {
+            self.fields
+                .notice_message
+                .clone_from(&self.detected_preset.notice_message);
+        }
+
+        let auto_slug = derive_cli_slug(&self.fields.app_name);
+        self.cli_command_origin = if self.fields.cli_symlink_name == auto_slug {
+            CliCommandOrigin::AutoDerived
+        } else {
+            CliCommandOrigin::UserEdited
         };
     }
 
     /// Inserts or replaces the `"custom"` icon tile with `path` and selects it.
     pub fn set_custom_icon(&mut self, path: PathBuf) {
-        const CUSTOM_ICON_ID: &str = "custom";
-
         let candidate = IconCandidate {
             id: CUSTOM_ICON_ID.to_owned(),
-            source: IconSource::CustomFile { path },
+            source: IconSource::File(path),
             caption: "Custom".to_owned(),
         };
 
@@ -459,15 +485,32 @@ impl InstallFormState {
             self.icon_candidates.push(candidate);
         }
 
-        CUSTOM_ICON_ID.clone_into(&mut self.selected_icon_id);
+        CUSTOM_ICON_ID.clone_into(&mut self.fields.selected_icon_id);
     }
 
     /// Inserts or selects a custom executable path chosen via the file chooser.
-    pub fn set_custom_executable(&mut self, path: &Path) {
-        let relative_or_full = path.strip_prefix(&self.source_path).ok().map_or_else(
-            || path.to_string_lossy().into_owned(),
-            |rel| rel.to_string_lossy().into_owned(),
-        );
+    ///
+    /// Returns `false` if a package requires an in-tree executable and `path` lies outside
+    /// `browse_root`.
+    pub fn set_custom_executable(&mut self, path: &Path) -> bool {
+        let resolved_rel = path
+            .strip_prefix(&self.browse_root)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let canon_root = fs::canonicalize(&self.browse_root).ok()?;
+                let canon_path = fs::canonicalize(path).ok()?;
+                canon_path
+                    .strip_prefix(&canon_root)
+                    .ok()
+                    .map(Path::to_path_buf)
+            });
+
+        let relative_or_full = match resolved_rel {
+            Some(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().into_owned(),
+            _ if self.package_kind.shows_executable_selector() => return false,
+            _ => path.to_string_lossy().into_owned(),
+        };
 
         if !self
             .executable_candidates
@@ -476,12 +519,12 @@ impl InstallFormState {
         {
             self.executable_candidates.push(ExecutableCandidate {
                 relative_path: relative_or_full.clone(),
-                kind: ExecutableCandidateKind::CustomFile,
                 display_label: relative_or_full.clone(),
             });
         }
 
-        self.selected_executable = Some(relative_or_full);
+        self.fields.selected_executable = Some(relative_or_full);
+        true
     }
 
     /// Returns the currently selected `IconSource`, falling back to `GenericFallback`.
@@ -489,7 +532,7 @@ impl InstallFormState {
     pub fn active_icon_source(&self) -> IconSource {
         self.icon_candidates
             .iter()
-            .find(|candidate| candidate.id == self.selected_icon_id)
+            .find(|candidate| candidate.id == self.fields.selected_icon_id)
             .map_or(IconSource::GenericFallback, |candidate| {
                 candidate.source.clone()
             })
@@ -503,12 +546,12 @@ impl InstallFormState {
     pub fn validate(&self) -> Result<InstallRequest, Vec<InstallValidationIssue>> {
         let mut issues = Vec::new();
 
-        let trimmed_name = self.app_name.trim();
+        let trimmed_name = self.fields.app_name.trim();
         if trimmed_name.is_empty() {
             issues.push(InstallValidationIssue::EmptyAppName);
         }
 
-        let launch_arguments = match parse_launch_arguments(&self.launch_arguments_text) {
+        let launch_arguments = match parse_launch_arguments(&self.fields.launch_arguments_text) {
             Ok(args) => args,
             Err(issue) => {
                 issues.push(issue);
@@ -517,7 +560,7 @@ impl InstallFormState {
         };
 
         let mut cleaned_env = Vec::new();
-        for (row_index, entry) in self.environment_variables.iter().enumerate() {
+        for (row_index, entry) in self.fields.environment_variables.iter().enumerate() {
             let key = entry.key.trim();
             if key.is_empty() {
                 if !entry.value.is_empty() {
@@ -540,33 +583,44 @@ impl InstallFormState {
             });
         }
 
-        let cli_symlink_name = if self.cli_symlink_enabled {
-            let trimmed_cmd = self.cli_symlink_name.trim();
-            if is_valid_cli_command(trimmed_cmd) {
-                Some(trimmed_cmd.to_owned())
-            } else {
+        let cli_symlink_name = if self.fields.cli_symlink_enabled {
+            let trimmed_cmd = self.fields.cli_symlink_name.trim();
+            if !is_valid_cli_command(trimmed_cmd) {
                 issues.push(InstallValidationIssue::InvalidCliCommandName {
                     command: trimmed_cmd.to_owned(),
                 });
                 None
+            } else if let Some(reason) = &self.cli_conflict_message {
+                issues.push(InstallValidationIssue::CliCommandConflict {
+                    command: trimmed_cmd.to_owned(),
+                    reason: reason.clone(),
+                });
+                None
+            } else {
+                Some(trimmed_cmd.to_owned())
             }
         } else {
             None
         };
 
-        if !issues.is_empty() {
-            return Err(issues);
-        }
-
         let executable_override = self
+            .fields
             .selected_executable
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
 
+        if self.package_kind.shows_executable_selector() && executable_override.is_none() {
+            issues.push(InstallValidationIssue::MissingExecutable);
+        }
+
+        if !issues.is_empty() {
+            return Err(issues);
+        }
+
         let startup_wm_class = {
-            let trimmed = self.startup_wm_class.trim();
+            let trimmed = self.fields.startup_wm_class.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
 
@@ -575,16 +629,18 @@ impl InstallFormState {
             package_kind: self.package_kind,
             target_mode: self.target_mode.clone(),
             app_name: trimmed_name.to_owned(),
+            comment: self.comment.clone(),
             selected_icon: self.active_icon_source(),
             executable_override,
             source_action: self.source_action,
-            install_unpacked: self.package_kind.supports_unpacked_mode()
-                && self.appimage_mode.is_unpacked(),
+            install_unpacked: self.supports_unpacked_mode
+                && self.fields.appimage_mode.is_unpacked(),
             launch_arguments,
             environment_variables: cleaned_env,
-            categories: parse_categories(&self.categories_text),
+            categories: parse_categories(&self.fields.categories_text),
             startup_wm_class,
-            run_in_terminal: self.run_in_terminal,
+            mime_types: self.mime_types.clone(),
+            run_in_terminal: self.fields.run_in_terminal,
             cli_symlink_name,
         })
     }
@@ -595,6 +651,8 @@ impl InstallFormState {
 pub enum InstallValidationIssue {
     /// Application display name is blank.
     EmptyAppName,
+    /// Directory or archive requires selecting an executable.
+    MissingExecutable,
     /// Launch arguments contain an unclosed single or double quote.
     UnclosedArgumentQuote,
     /// Environment variable key contains unsupported characters or starts with a digit.
@@ -614,6 +672,13 @@ pub enum InstallValidationIssue {
         /// Invalid command name entered by the user.
         command: String,
     },
+    /// Target CLI command in `~/.local/bin` is already occupied by a foreign file.
+    CliCommandConflict {
+        /// Conflicting command name.
+        command: String,
+        /// Explanation of the existing entry.
+        reason: String,
+    },
 }
 
 impl InstallValidationIssue {
@@ -622,6 +687,9 @@ impl InstallValidationIssue {
     pub fn user_message(&self) -> String {
         match self {
             Self::EmptyAppName => "Application name cannot be empty.".to_owned(),
+            Self::MissingExecutable => {
+                "Select an executable inside the application before installing.".to_owned()
+            }
             Self::UnclosedArgumentQuote => "Launch arguments contain an unclosed quote.".to_owned(),
             Self::InvalidEnvironmentKey { key, .. } => format!(
                 "Invalid environment variable name “{key}”. Use letters, digits, and underscores."
@@ -638,6 +706,7 @@ impl InstallValidationIssue {
                     )
                 }
             }
+            Self::CliCommandConflict { reason, .. } => reason.clone(),
         }
     }
 }
@@ -653,6 +722,8 @@ pub struct InstallRequest {
     pub target_mode: InstallTargetMode,
     /// Trimmed display name for the application.
     pub app_name: String,
+    /// Desktop entry comment/description.
+    pub comment: String,
     /// Selected icon source.
     pub selected_icon: IconSource,
     /// Explicit executable relative path or custom file path, if overridden.
@@ -669,183 +740,18 @@ pub struct InstallRequest {
     pub categories: Vec<String>,
     /// Optional `StartupWMClass` override.
     pub startup_wm_class: Option<String>,
+    /// Harvested `FreeDesktop` `MimeType` values.
+    pub mime_types: Vec<String>,
     /// Whether the application runs inside a terminal.
     pub run_in_terminal: bool,
     /// Optional `~/.local/bin` command symlink name.
     pub cli_symlink_name: Option<String>,
 }
 
-/// Builds a deterministic UI inspection draft from a local path and basic metadata.
+/// Formats a list of parsed launch arguments back into a single shell-quoted string.
 #[must_use]
-pub fn build_path_inspection_draft(
-    path: PathBuf,
-    is_directory: bool,
-    source_size_bytes: Option<u64>,
-) -> InstallInspectionDraft {
-    let source_display_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-
-    let package_kind = classify_package_kind(&path, is_directory);
-    let suggested_name = derive_display_name(&source_display_name);
-    let default_cli_command = derive_cli_slug(&suggested_name);
-
-    let fallback_icon_id = "fallback".to_owned();
-    let icon_candidates = vec![IconCandidate {
-        id: fallback_icon_id.clone(),
-        source: IconSource::GenericFallback,
-        caption: "Default".to_owned(),
-    }];
-
-    InstallInspectionDraft {
-        source_path: path,
-        source_display_name,
-        source_size_bytes,
-        package_kind,
-        suggested_name,
-        executable_candidates: Vec::new(),
-        selected_executable: None,
-        icon_candidates,
-        selected_icon_id: fallback_icon_id,
-        existing_match: None,
-        launch_arguments: String::new(),
-        categories: String::new(),
-        startup_wm_class: String::new(),
-        run_in_terminal: false,
-        default_cli_command,
-    }
-}
-
-/// Classifies a source path into its [`InstallPackageKind`] from directory status and suffix.
-#[must_use]
-pub fn classify_package_kind(path: &Path, is_directory: bool) -> InstallPackageKind {
-    const ARCHIVE_SUFFIXES: [&str; 9] = [
-        ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2", ".zip",
-    ];
-
-    if is_directory {
-        return InstallPackageKind::Directory;
-    }
-
-    let Some(file_name) = path.file_name().map(|name| name.to_string_lossy()) else {
-        return InstallPackageKind::StandaloneBinary;
-    };
-
-    let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".appimage") {
-        return InstallPackageKind::AppImage;
-    }
-
-    if ARCHIVE_SUFFIXES
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-    {
-        return InstallPackageKind::Archive;
-    }
-
-    InstallPackageKind::StandaloneBinary
-}
-
-/// Derives a clean application display name from a package filename or directory name.
-#[must_use]
-pub fn derive_display_name(file_name: &str) -> String {
-    let trimmed = file_name.trim();
-    if trimmed.is_empty() {
-        return "Application".to_owned();
-    }
-
-    let without_suffix = strip_packaging_suffix(trimmed);
-    let mut tokens: Vec<&str> = without_suffix
-        .split(['-', '_', ' '])
-        .filter(|token| !token.is_empty())
-        .collect();
-
-    while tokens.len() > 1 {
-        if tokens.len() > 2
-            && let [.., prev, last] = tokens.as_slice()
-            && prev.eq_ignore_ascii_case("x86")
-            && *last == "64"
-        {
-            tokens.pop();
-            tokens.pop();
-            continue;
-        }
-
-        let Some(last) = tokens.last().copied() else {
-            break;
-        };
-        if is_platform_or_arch_token(last) || is_version_token(last) {
-            tokens.pop();
-        } else {
-            break;
-        }
-    }
-
-    let mut filtered = Vec::with_capacity(tokens.len());
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        if index > 0 && token.eq_ignore_ascii_case("x86") && tokens.get(index + 1) == Some(&"64") {
-            index += 2;
-            continue;
-        }
-        if index > 0 && is_platform_or_arch_token(token) {
-            index += 1;
-            continue;
-        }
-        filtered.push(token);
-        index += 1;
-    }
-
-    if filtered.is_empty() {
-        return without_suffix.to_owned();
-    }
-
-    let words: Vec<String> = filtered
-        .into_iter()
-        .flat_map(|token| {
-            if is_version_token(token) {
-                vec![token.to_owned()]
-            } else {
-                token
-                    .split('.')
-                    .filter(|part| !part.is_empty())
-                    .map(capitalize_word)
-                    .collect()
-            }
-        })
-        .collect();
-
-    if words.is_empty() {
-        "Application".to_owned()
-    } else {
-        words.join(" ")
-    }
-}
-
-/// Derives a lowercase filesystem/CLI slug (`[a-z0-9-]`) from an application name.
-#[must_use]
-pub fn derive_cli_slug(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    let mut last_was_dash = true;
-
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_was_dash = false;
-        } else if !last_was_dash {
-            slug.push('-');
-            last_was_dash = true;
-        }
-    }
-
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-
-    slug
+pub fn format_launch_arguments(args: &[String]) -> String {
+    shlex::try_join(args.iter().map(String::as_str)).unwrap_or_else(|_| args.join(" "))
 }
 
 /// Formats a byte count into a human-readable size string (`B`, `KB`, `MB`, `GB`).
@@ -873,81 +779,7 @@ pub fn format_byte_size(bytes: u64) -> String {
 /// Returns [`InstallValidationIssue::UnclosedArgumentQuote`] if a single or double quote
 /// is left open at the end of `input`.
 pub fn parse_launch_arguments(input: &str) -> Result<Vec<String>, InstallValidationIssue> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum QuoteMode {
-        Unquoted,
-        Single,
-        Double,
-    }
-
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut has_token = false;
-    let mut quote = QuoteMode::Unquoted;
-    let mut escaped = false;
-
-    for ch in input.chars() {
-        if escaped {
-            current.push(ch);
-            has_token = true;
-            escaped = false;
-            continue;
-        }
-
-        match quote {
-            QuoteMode::Unquoted => match ch {
-                '\\' => {
-                    escaped = true;
-                    has_token = true;
-                }
-                '\'' => {
-                    quote = QuoteMode::Single;
-                    has_token = true;
-                }
-                '"' => {
-                    quote = QuoteMode::Double;
-                    has_token = true;
-                }
-                c if c.is_whitespace() => {
-                    if has_token {
-                        args.push(std::mem::take(&mut current));
-                        has_token = false;
-                    }
-                }
-                c => {
-                    current.push(c);
-                    has_token = true;
-                }
-            },
-            QuoteMode::Single => {
-                if ch == '\'' {
-                    quote = QuoteMode::Unquoted;
-                } else {
-                    current.push(ch);
-                }
-            }
-            QuoteMode::Double => match ch {
-                '\\' => escaped = true,
-                '"' => quote = QuoteMode::Unquoted,
-                c => current.push(c),
-            },
-        }
-    }
-
-    if quote != QuoteMode::Unquoted {
-        return Err(InstallValidationIssue::UnclosedArgumentQuote);
-    }
-
-    if escaped {
-        current.push('\\');
-        has_token = true;
-    }
-
-    if has_token {
-        args.push(current);
-    }
-
-    Ok(args)
+    shlex::split(input).ok_or(InstallValidationIssue::UnclosedArgumentQuote)
 }
 
 /// Splits semicolon- or comma-separated `FreeDesktop` categories and removes duplicates.
@@ -985,102 +817,6 @@ pub fn is_valid_env_key(key: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-/// Checks whether `command` is a safe single-segment CLI symlink filename.
-#[must_use]
-pub fn is_valid_cli_command(command: &str) -> bool {
-    if command.is_empty() || command == "." || command == ".." {
-        return false;
-    }
-
-    command
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-}
-
-fn strip_packaging_suffix(name: &str) -> &str {
-    const SUFFIXES: [&str; 10] = [
-        ".appimage",
-        ".tar.gz",
-        ".tgz",
-        ".tar.xz",
-        ".txz",
-        ".tar.zst",
-        ".tzst",
-        ".tar.bz2",
-        ".tbz2",
-        ".zip",
-    ];
-
-    let lower = name.to_ascii_lowercase();
-    for suffix in SUFFIXES {
-        if lower.ends_with(suffix) && name.len() > suffix.len() {
-            return &name[..name.len() - suffix.len()];
-        }
-    }
-
-    name
-}
-
-fn is_platform_or_arch_token(token: &str) -> bool {
-    matches!(
-        token.to_ascii_lowercase().as_str(),
-        "x86_64"
-            | "x86-64"
-            | "x64"
-            | "amd64"
-            | "aarch64"
-            | "arm64"
-            | "i386"
-            | "i686"
-            | "linux"
-            | "gnu"
-            | "musl"
-            | "portable"
-            | "appimage"
-    )
-}
-
-fn is_version_token(token: &str) -> bool {
-    let stripped = token
-        .strip_prefix('v')
-        .or_else(|| token.strip_prefix('V'))
-        .unwrap_or(token);
-
-    if stripped.is_empty() {
-        return false;
-    }
-
-    let mut has_digit = false;
-    let mut has_dot = false;
-    for ch in stripped.chars() {
-        if ch.is_ascii_digit() {
-            has_digit = true;
-        } else if ch == '.' {
-            has_dot = true;
-        } else {
-            return false;
-        }
-    }
-
-    has_digit && (has_dot || token.starts_with('v') || token.starts_with('V'))
-}
-
-fn capitalize_word(word: &str) -> String {
-    let mut chars = word.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-
-    if first.is_lowercase() {
-        let mut out = String::with_capacity(word.len());
-        out.extend(first.to_uppercase());
-        out.push_str(chars.as_str());
-        out
-    } else {
-        word.to_owned()
-    }
-}
-
 fn format_scaled_unit(bytes: u64, unit: u64, suffix: &str) -> String {
     let rounded_tenths = bytes.saturating_mul(10).saturating_add(unit / 2) / unit;
     let whole = rounded_tenths / 10;
@@ -1098,40 +834,40 @@ fn format_scaled_unit(bytes: u64, unit: u64, suffix: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn classifies_supported_package_formats() {
-        assert_eq!(
-            classify_package_kind(Path::new("/tmp/Obsidian-1.7.7.AppImage"), false),
-            InstallPackageKind::AppImage
-        );
-        assert_eq!(
-            classify_package_kind(Path::new("/tmp/my-tool.appimage"), false),
-            InstallPackageKind::AppImage
-        );
-        assert_eq!(
-            classify_package_kind(Path::new("/tmp/Antigravity-linux-x64.tar.gz"), false),
-            InstallPackageKind::Archive
-        );
-        assert_eq!(
-            classify_package_kind(Path::new("/tmp/blender-4.3.2-linux-x64.tar.xz"), false),
-            InstallPackageKind::Archive
-        );
-        assert_eq!(
-            classify_package_kind(Path::new("/tmp/tool.tar.zst"), false),
-            InstallPackageKind::Archive
-        );
-        assert_eq!(
-            classify_package_kind(Path::new("/tmp/archive.zip"), false),
-            InstallPackageKind::Archive
-        );
-        assert_eq!(
-            classify_package_kind(Path::new("/tmp/Antigravity"), true),
-            InstallPackageKind::Directory
-        );
-        assert_eq!(
-            classify_package_kind(Path::new("/tmp/ripgrep"), false),
-            InstallPackageKind::StandaloneBinary
-        );
+    fn sample_draft(package_kind: InstallPackageKind, name: &str) -> InstallInspectionDraft {
+        let fallback_icon_id = FALLBACK_ICON_ID.to_owned();
+        InstallInspectionDraft {
+            source_path: PathBuf::from(format!("/tmp/{name}")),
+            source_display_name: name.to_owned(),
+            source_size_bytes: None,
+            package_kind,
+            browse_root: PathBuf::from("/tmp"),
+            supports_unpacked_mode: package_kind.supports_unpacked_mode(),
+            comment: String::new(),
+            executable_candidates: Vec::new(),
+            icon_candidates: vec![IconCandidate {
+                id: fallback_icon_id.clone(),
+                source: IconSource::GenericFallback,
+                caption: "Default".to_owned(),
+            }],
+            existing_match: None,
+            detected_preset: InstallFormPreset {
+                app_name: name.to_owned(),
+                selected_icon_id: fallback_icon_id,
+                selected_executable: None,
+                appimage_mode: AppImagePayloadMode::SingleFile,
+                launch_arguments_text: String::new(),
+                environment_variables: Vec::new(),
+                categories_text: String::new(),
+                startup_wm_class: String::new(),
+                run_in_terminal: false,
+                cli_symlink_enabled: true,
+                cli_symlink_name: derive_cli_slug(name),
+                notice_message: None,
+            },
+            existing_preset: None,
+            mime_types: Vec::new(),
+        }
     }
 
     #[test]
@@ -1231,42 +967,43 @@ mod tests {
 
     #[test]
     fn validates_form_state_and_produces_typed_request() {
-        let mut draft = build_path_inspection_draft(
-            PathBuf::from("/tmp/Antigravity-linux-x64-1.14.2.tar.gz"),
-            false,
-            Some(432_013_312),
-        );
+        let mut draft = sample_draft(InstallPackageKind::Archive, "Antigravity");
+        draft.detected_preset.selected_executable = Some("antigravity".to_owned());
         draft.existing_match = Some(ExistingAppMatch {
             app_id: "antigravity".to_owned(),
             display_name: "Antigravity".to_owned(),
         });
 
         let mut form = InstallFormState::from_draft(&draft);
-        assert!(form.cli_symlink_enabled);
+        assert!(form.fields.cli_symlink_enabled);
         assert_eq!(
             form.target_mode,
-            InstallTargetMode::UpdateExisting {
+            InstallTargetMode::UpdateExisting(ExistingAppMatch {
                 app_id: "antigravity".to_owned(),
                 display_name: "Antigravity".to_owned(),
-            }
+            })
         );
 
         form.toggle_target_mode();
         assert_eq!(form.target_mode, InstallTargetMode::NewInstall);
 
         form.set_app_name("Antigravity Nightly".to_owned());
-        assert_eq!(form.cli_symlink_name, "antigravity-nightly");
+        assert_eq!(form.fields.cli_symlink_name, "antigravity-nightly");
 
-        form.launch_arguments_text = "--ozone-platform=wayland".to_owned();
-        form.categories_text = "Development;IDE;".to_owned();
-        form.environment_variables.push(EnvironmentVariableEntry {
-            key: "ELECTRON_OZONE_PLATFORM_HINT".to_owned(),
-            value: "auto".to_owned(),
-        });
-        form.environment_variables.push(EnvironmentVariableEntry {
-            key: String::new(),
-            value: String::new(),
-        });
+        form.fields.launch_arguments_text = "--ozone-platform=wayland".to_owned();
+        form.fields.categories_text = "Development;IDE;".to_owned();
+        form.fields
+            .environment_variables
+            .push(EnvironmentVariableEntry {
+                key: "ELECTRON_OZONE_PLATFORM_HINT".to_owned(),
+                value: "auto".to_owned(),
+            });
+        form.fields
+            .environment_variables
+            .push(EnvironmentVariableEntry {
+                key: String::new(),
+                value: String::new(),
+            });
 
         let request = form
             .validate()
@@ -1283,19 +1020,23 @@ mod tests {
 
     #[test]
     fn validation_reports_empty_name_bad_env_and_bad_cli_command() {
-        let draft = build_path_inspection_draft(PathBuf::from("/tmp/app.AppImage"), false, None);
+        let draft = sample_draft(InstallPackageKind::AppImage, "App");
         let mut form = InstallFormState::from_draft(&draft);
         form.set_app_name("   ".to_owned());
-        form.launch_arguments_text = "'unclosed".to_owned();
-        form.environment_variables.push(EnvironmentVariableEntry {
-            key: "1BAD".to_owned(),
-            value: "value".to_owned(),
-        });
-        form.environment_variables.push(EnvironmentVariableEntry {
-            key: String::new(),
-            value: "orphan".to_owned(),
-        });
-        form.cli_symlink_enabled = true;
+        form.fields.launch_arguments_text = "'unclosed".to_owned();
+        form.fields
+            .environment_variables
+            .push(EnvironmentVariableEntry {
+                key: "1BAD".to_owned(),
+                value: "value".to_owned(),
+            });
+        form.fields
+            .environment_variables
+            .push(EnvironmentVariableEntry {
+                key: String::new(),
+                value: "orphan".to_owned(),
+            });
+        form.fields.cli_symlink_enabled = true;
         form.set_cli_symlink_name("bad/name".to_owned());
 
         let issues = form
@@ -1317,5 +1058,12 @@ mod tests {
                 command: "bad/name".to_owned(),
             })
         );
+
+        let dir_draft = sample_draft(InstallPackageKind::Directory, "MyDir");
+        let dir_form = InstallFormState::from_draft(&dir_draft);
+        let dir_issues = dir_form
+            .validate()
+            .expect_err("Directory without executable must fail validation");
+        assert!(dir_issues.contains(&InstallValidationIssue::MissingExecutable));
     }
 }
