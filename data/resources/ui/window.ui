@@ -18,7 +18,11 @@
     </child>
 
     <property name="content">
-      <object class="AdwOverlaySplitView" id="split_view">
+      <object class="AdwToastOverlay" id="toast_overlay">
+        <property name="child">
+          <object class="GtkOverlay" id="drop_overlay_container">
+            <property name="child">
+              <object class="AdwOverlaySplitView" id="split_view">
         <property name="sidebar-position">end</property>
         <property name="show-sidebar">false</property>
         <property name="min-sidebar-width">320</property>
@@ -40,9 +44,11 @@
             <child type="top">
               <object class="AdwHeaderBar" id="header_bar">
                 <child type="start">
-                  <object class="GtkMenuButton" id="install_menu_button">
+                  <object class="AdwSplitButton" id="install_split_button">
+                    <property name="action-name">win.install-file</property>
                     <property name="menu-model">install_menu</property>
-                    <property name="tooltip-text">Install Application</property>
+                    <property name="tooltip-text">Install Application File or Archive</property>
+                    <property name="dropdown-tooltip">More Install Options</property>
                     <property name="child">
                       <object class="AdwButtonContent">
                         <property name="icon-name">list-add-symbolic</property>
@@ -106,14 +112,29 @@
                         <property name="title">No Applications Installed</property>
                         <property name="description">Drop an AppImage, folder, or archive here to install it.</property>
                         <property name="child">
-                          <object class="GtkMenuButton" id="empty_install_button">
+                          <object class="GtkBox">
+                            <property name="orientation">horizontal</property>
+                            <property name="spacing">12</property>
                             <property name="halign">center</property>
-                            <property name="label">Install App…</property>
-                            <property name="menu-model">install_menu</property>
-                            <style>
-                              <class name="suggested-action"/>
-                              <class name="pill"/>
-                            </style>
+                            <child>
+                              <object class="GtkButton" id="empty_install_file_button">
+                                <property name="label">Install File…</property>
+                                <property name="action-name">win.install-file</property>
+                                <style>
+                                  <class name="suggested-action"/>
+                                  <class name="pill"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="empty_install_folder_button">
+                                <property name="label">Install Folder…</property>
+                                <property name="action-name">win.install-folder</property>
+                                <style>
+                                  <class name="pill"/>
+                                </style>
+                              </object>
+                            </child>
                           </object>
                         </property>
                       </object>
@@ -125,15 +146,61 @@
           </object>
         </property>
       </object>
+            </property>
+            <child type="overlay">
+              <object class="GtkBox" id="drop_overlay">
+                <property name="visible">false</property>
+                <property name="can-target">false</property>
+                <property name="halign">fill</property>
+                <property name="valign">fill</property>
+                <style>
+                  <class name="drop-overlay-scrim"/>
+                </style>
+                <child>
+                  <object class="GtkBox">
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">8</property>
+                    <property name="halign">center</property>
+                    <property name="valign">center</property>
+                    <property name="hexpand">true</property>
+                    <property name="vexpand">true</property>
+                    <style>
+                      <class name="drop-overlay-card"/>
+                    </style>
+                    <child>
+                      <object class="GtkImage">
+                        <property name="icon-name">document-save-symbolic</property>
+                        <property name="pixel-size">48</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel">
+                        <property name="label">Drop to Install</property>
+                        <style>
+                          <class name="title-2"/>
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel">
+                        <property name="label">Release to inspect this application or folder</property>
+                        <style>
+                          <class name="dim-label"/>
+                        </style>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </property>
+      </object>
     </property>
   </template>
 
   <menu id="install_menu">
     <section>
-      <item>
-        <attribute name="label">Install File or Archive…</attribute>
-        <attribute name="action">win.install-file</attribute>
-      </item>
       <item>
         <attribute name="label">Install Folder…</attribute>
         <attribute name="action">win.install-folder</attribute>

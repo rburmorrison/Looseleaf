@@ -14,6 +14,13 @@ pub const RESOURCE_PREFIX: &str = "/io/github/rburmorrison/Looseleaf";
 /// Resource URI path for the main window composite template.
 pub const WINDOW_TEMPLATE_RESOURCE_PATH: &str = "/io/github/rburmorrison/Looseleaf/ui/window.ui";
 
+/// Resource URI path for the install dialog composite template.
+pub const INSTALL_DIALOG_TEMPLATE_RESOURCE_PATH: &str =
+    "/io/github/rburmorrison/Looseleaf/ui/install_dialog.ui";
+
+/// Resource URI path for the application stylesheet.
+pub const STYLE_RESOURCE_PATH: &str = "/io/github/rburmorrison/Looseleaf/style.css";
+
 static RESOURCE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/looseleaf.gresource"));
 static REGISTER_ONCE: Once = Once::new();
 
@@ -53,5 +60,21 @@ mod tests {
             .expect("Compiled window template resource should be valid UTF-8");
         assert!(xml.contains("LooseleafWindow"));
         assert!(xml.contains("No Applications Installed"));
+
+        let dialog_data = gio::resources_lookup_data(
+            INSTALL_DIALOG_TEMPLATE_RESOURCE_PATH,
+            gio::ResourceLookupFlags::NONE,
+        )
+        .expect("Install dialog template should be present in registered GResource");
+        let dialog_xml = std::str::from_utf8(dialog_data.as_ref())
+            .expect("Compiled install dialog template resource should be valid UTF-8");
+        assert!(dialog_xml.contains("LooseleafInstallDialog"));
+
+        let style_data =
+            gio::resources_lookup_data(STYLE_RESOURCE_PATH, gio::ResourceLookupFlags::NONE)
+                .expect("Application stylesheet should be present in registered GResource");
+        let style_css = std::str::from_utf8(style_data.as_ref())
+            .expect("Application stylesheet should be valid UTF-8");
+        assert!(style_css.contains(".drop-overlay-card"));
     }
 }

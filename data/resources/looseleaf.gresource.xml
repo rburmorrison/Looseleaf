@@ -2,5 +2,7 @@
 <gresources>
   <gresource prefix="/io/github/rburmorrison/Looseleaf">
     <file preprocess="xml-stripblanks">ui/window.ui</file>
+    <file preprocess="xml-stripblanks">ui/install_dialog.ui</file>
+    <file>style.css</file>
   </gresource>
 </gresources>

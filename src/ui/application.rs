@@ -1,7 +1,7 @@
-use gtk4::{gio, glib, prelude::*};
+use gtk4::{gdk, gio, glib, prelude::*};
 use libadwaita as adw;
 
-use crate::app_info::APP_ID;
+use crate::app_info::{APP_ID, STYLE_RESOURCE_PATH};
 use crate::ui::LooseleafWindow;
 
 /// Entry point wrapper around `adw::Application`.
@@ -18,6 +18,7 @@ impl LooseleafApplication {
 
         register_application_actions(&inner);
         inner.set_accels_for_action("app.quit", &["<Control>q"]);
+        inner.connect_startup(|_| load_application_css());
         inner.connect_activate(present_main_window);
 
         Self { inner }
@@ -52,6 +53,19 @@ fn register_application_actions(application: &adw::Application) {
         .build();
 
     application.add_action_entries([quit, preferences, about]);
+}
+
+fn load_application_css() {
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_resource(STYLE_RESOURCE_PATH);
+
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
 }
 
 fn present_main_window(application: &adw::Application) {

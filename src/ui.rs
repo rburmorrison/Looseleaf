@@ -1,7 +1,10 @@
 mod application;
+mod install_dialog;
+pub mod install_model;
 mod window;
 
 pub use application::LooseleafApplication;
+pub use install_dialog::LooseleafInstallDialog;
 pub use window::LooseleafWindow;
 
 const EMPTY_STACK_PAGE_NAME: &str = "empty";

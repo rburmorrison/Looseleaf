@@ -1,0 +1,451 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk" version="4.14"/>
+  <requires lib="Adw" version="1.7"/>
+
+  <template class="LooseleafInstallDialog" parent="AdwDialog">
+    <property name="title">Install Application</property>
+    <property name="content-width">520</property>
+    <property name="content-height">640</property>
+
+    <property name="child">
+      <object class="AdwToolbarView">
+        <child type="top">
+          <object class="AdwHeaderBar">
+            <property name="show-start-title-buttons">false</property>
+            <property name="show-end-title-buttons">false</property>
+
+            <child type="start">
+              <object class="GtkButton" id="cancel_button">
+                <property name="label">Cancel</property>
+              </object>
+            </child>
+
+            <property name="title-widget">
+              <object class="AdwWindowTitle" id="header_title">
+                <property name="title">Install Application</property>
+              </object>
+            </property>
+
+            <child type="end">
+              <object class="GtkButton" id="submit_button">
+                <property name="label">Install</property>
+                <style>
+                  <class name="suggested-action"/>
+                </style>
+              </object>
+            </child>
+          </object>
+        </child>
+
+        <child type="top">
+          <object class="AdwBanner" id="smart_match_banner">
+            <property name="revealed">false</property>
+          </object>
+        </child>
+
+        <child type="top">
+          <object class="AdwBanner" id="validation_banner">
+            <property name="revealed">false</property>
+          </object>
+        </child>
+
+        <property name="content">
+          <object class="GtkStack" id="stage_stack">
+            <property name="transition-type">crossfade</property>
+
+            <child>
+              <object class="GtkStackPage">
+                <property name="name">inspecting</property>
+                <property name="child">
+                  <object class="GtkBox">
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">12</property>
+                    <property name="halign">center</property>
+                    <property name="valign">center</property>
+                    <property name="margin-start">24</property>
+                    <property name="margin-end">24</property>
+                    <property name="margin-top">24</property>
+                    <property name="margin-bottom">24</property>
+                    <child>
+                      <object class="AdwSpinner">
+                        <property name="width-request">32</property>
+                        <property name="height-request">32</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel">
+                        <property name="label">Inspecting Package…</property>
+                        <style>
+                          <class name="title-3"/>
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="inspecting_message_label">
+                        <property name="wrap">true</property>
+                        <property name="justify">center</property>
+                        <style>
+                          <class name="dim-label"/>
+                        </style>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <child>
+              <object class="GtkStackPage">
+                <property name="name">configure</property>
+                <property name="child">
+                  <object class="GtkScrolledWindow">
+                    <property name="hscrollbar-policy">never</property>
+                    <property name="vexpand">true</property>
+                    <property name="child">
+                      <object class="AdwClamp">
+                        <property name="maximum-size">480</property>
+                        <property name="margin-top">18</property>
+                        <property name="margin-bottom">24</property>
+                        <property name="margin-start">16</property>
+                        <property name="margin-end">16</property>
+                        <property name="child">
+                          <object class="GtkBox">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">18</property>
+
+                            <child>
+                              <object class="GtkBox">
+                                <property name="orientation">horizontal</property>
+                                <property name="spacing">14</property>
+                                <property name="valign">center</property>
+                                <child>
+                                  <object class="GtkImage" id="preview_icon_image">
+                                    <property name="pixel-size">64</property>
+                                    <property name="icon-name">application-x-executable-symbolic</property>
+                                    <style>
+                                      <class name="icon-dropshadow"/>
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkBox">
+                                    <property name="orientation">vertical</property>
+                                    <property name="spacing">4</property>
+                                    <property name="valign">center</property>
+                                    <property name="hexpand">true</property>
+                                    <child>
+                                      <object class="GtkLabel" id="source_name_label">
+                                        <property name="xalign">0</property>
+                                        <property name="ellipsize">middle</property>
+                                        <style>
+                                          <class name="title-4"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkLabel" id="source_meta_label">
+                                        <property name="xalign">0</property>
+                                        <style>
+                                          <class name="dim-label"/>
+                                          <class name="caption"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Icon</property>
+                                <child>
+                                  <object class="GtkScrolledWindow">
+                                    <property name="hscrollbar-policy">automatic</property>
+                                    <property name="vscrollbar-policy">never</property>
+                                    <property name="child">
+                                      <object class="GtkBox">
+                                        <property name="orientation">horizontal</property>
+                                        <property name="spacing">8</property>
+                                        <property name="margin-top">2</property>
+                                        <property name="margin-bottom">4</property>
+                                        <child>
+                                          <object class="GtkBox" id="icon_tiles_box">
+                                            <property name="orientation">horizontal</property>
+                                            <property name="spacing">8</property>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="GtkButton" id="choose_icon_button">
+                                            <property name="tooltip-text">Choose custom icon…</property>
+                                            <style>
+                                              <class name="icon-tile"/>
+                                            </style>
+                                            <property name="child">
+                                              <object class="GtkBox">
+                                                <property name="orientation">vertical</property>
+                                                <property name="spacing">6</property>
+                                                <property name="valign">center</property>
+                                                <property name="halign">center</property>
+                                                <child>
+                                                  <object class="GtkImage">
+                                                    <property name="icon-name">document-open-symbolic</property>
+                                                    <property name="pixel-size">24</property>
+                                                  </object>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkLabel">
+                                                    <property name="label">Custom</property>
+                                                    <style>
+                                                      <class name="caption"/>
+                                                    </style>
+                                                  </object>
+                                                </child>
+                                              </object>
+                                            </property>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <child>
+                                  <object class="AdwEntryRow" id="name_row">
+                                    <property name="title">Name</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="executable_row">
+                                    <property name="title">Executable</property>
+                                    <child type="suffix">
+                                      <object class="GtkButton" id="choose_executable_button">
+                                        <property name="icon-name">folder-open-symbolic</property>
+                                        <property name="valign">center</property>
+                                        <property name="tooltip-text">Choose another executable…</property>
+                                        <style>
+                                          <class name="flat"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwActionRow" id="source_action_row">
+                                    <property name="title">Source File</property>
+                                    <child type="suffix">
+                                      <object class="AdwToggleGroup" id="source_action_toggle_group">
+                                        <property name="valign">center</property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="unpacked_switch_row">
+                                    <property name="title">Install Unpacked</property>
+                                    <property name="subtitle">Extract AppImage payload to avoid FUSE dependency</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwExpanderRow" id="cli_symlink_row">
+                                    <property name="title">Expose in PATH</property>
+                                    <property name="subtitle">Create a command symlink in ~/.local/bin</property>
+                                    <property name="show-enable-switch">true</property>
+                                    <property name="enable-expansion">true</property>
+
+                                    <child>
+                                      <object class="AdwEntryRow" id="cli_command_row">
+                                        <property name="title">Command Name</property>
+                                      </object>
+                                    </child>
+
+                                    <child>
+                                      <object class="GtkListBoxRow" id="cli_warning_row">
+                                        <property name="activatable">false</property>
+                                        <property name="selectable">false</property>
+                                        <property name="visible">false</property>
+                                        <property name="child">
+                                          <object class="GtkLabel" id="cli_warning_label">
+                                            <property name="xalign">0</property>
+                                            <property name="wrap">true</property>
+                                            <property name="margin-start">12</property>
+                                            <property name="margin-end">12</property>
+                                            <property name="margin-top">6</property>
+                                            <property name="margin-bottom">6</property>
+                                            <style>
+                                              <class name="error"/>
+                                              <class name="caption"/>
+                                            </style>
+                                          </object>
+                                        </property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <child>
+                                  <object class="AdwExpanderRow" id="advanced_expander_row">
+                                    <property name="title">Advanced</property>
+                                    <property name="subtitle">Launch arguments, environment, and desktop metadata</property>
+
+                                    <child>
+                                      <object class="AdwEntryRow" id="launch_args_row">
+                                        <property name="title">Launch Arguments</property>
+                                      </object>
+                                    </child>
+
+                                    <child>
+                                      <object class="AdwActionRow" id="env_header_row">
+                                        <property name="title">Environment Variables</property>
+                                        <property name="subtitle">Custom variables passed when launching</property>
+                                        <child type="suffix">
+                                          <object class="GtkButton" id="add_env_button">
+                                            <property name="valign">center</property>
+                                            <property name="tooltip-text">Add environment variable</property>
+                                            <style>
+                                              <class name="flat"/>
+                                            </style>
+                                            <property name="child">
+                                              <object class="AdwButtonContent">
+                                                <property name="icon-name">list-add-symbolic</property>
+                                                <property name="label">Add</property>
+                                              </object>
+                                            </property>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </child>
+
+                                    <child>
+                                      <object class="GtkListBoxRow" id="env_list_row">
+                                        <property name="activatable">false</property>
+                                        <property name="selectable">false</property>
+                                        <property name="visible">false</property>
+                                        <property name="child">
+                                          <object class="GtkBox" id="env_rows_box">
+                                            <property name="orientation">vertical</property>
+                                            <property name="spacing">6</property>
+                                            <property name="margin-start">12</property>
+                                            <property name="margin-end">12</property>
+                                            <property name="margin-top">8</property>
+                                            <property name="margin-bottom">8</property>
+                                            <style>
+                                              <class name="env-rows-container"/>
+                                            </style>
+                                          </object>
+                                        </property>
+                                      </object>
+                                    </child>
+
+                                    <child>
+                                      <object class="AdwEntryRow" id="categories_row">
+                                        <property name="title">Categories</property>
+                                      </object>
+                                    </child>
+
+                                    <child>
+                                      <object class="AdwEntryRow" id="wm_class_row">
+                                        <property name="title">StartupWMClass</property>
+                                      </object>
+                                    </child>
+
+                                    <child>
+                                      <object class="AdwSwitchRow" id="terminal_row">
+                                        <property name="title">Run in Terminal</property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                          </object>
+                        </property>
+                      </object>
+                    </property>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <child>
+              <object class="GtkStackPage">
+                <property name="name">installing</property>
+                <property name="child">
+                  <object class="GtkBox">
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">12</property>
+                    <property name="halign">center</property>
+                    <property name="valign">center</property>
+                    <property name="margin-start">24</property>
+                    <property name="margin-end">24</property>
+                    <property name="margin-top">24</property>
+                    <property name="margin-bottom">24</property>
+                    <child>
+                      <object class="AdwSpinner">
+                        <property name="width-request">32</property>
+                        <property name="height-request">32</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="installing_title_label">
+                        <property name="label">Installing Application…</property>
+                        <style>
+                          <class name="title-3"/>
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="installing_message_label">
+                        <property name="wrap">true</property>
+                        <property name="justify">center</property>
+                        <style>
+                          <class name="dim-label"/>
+                        </style>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkProgressBar" id="installing_progress_bar">
+                        <property name="width-request">260</property>
+                        <property name="visible">false</property>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <child>
+              <object class="GtkStackPage">
+                <property name="name">error</property>
+                <property name="child">
+                  <object class="AdwStatusPage" id="error_status_page">
+                    <property name="icon-name">dialog-error-symbolic</property>
+                    <property name="title">Unable to Open Package</property>
+                    <property name="child">
+                      <object class="GtkButton" id="error_close_button">
+                        <property name="label">Close</property>
+                        <property name="halign">center</property>
+                        <style>
+                          <class name="pill"/>
+                        </style>
+                      </object>
+                    </property>
+                  </object>
+                </property>
+              </object>
+            </child>
+          </object>
+        </property>
+      </object>
+    </property>
+  </template>
+</interface>
