@@ -15,6 +15,12 @@ Looseleaf is a Linux application for installing and managing graphical applicati
 - Comment only non-obvious constraints, ordering, or surprises instead of narrating what the code already says, and update stale comments when behavior changes.
 - Document public and cross-module items with a concise brief, adding `# Errors`, `# Panics`, and `# Safety` sections only when applicable. Omit empty contract sections, redundant prose across levels, and `# Examples` unless they materially clarify use.
 
+## UI Conventions
+
+- Write natural user-facing copy without em dashes or semicolons.
+- Use Title Case for UI headings, labels, tooltips, and short status values (such as `Not Installed` or `Open Full Preview`), reserving sentence case for full explanatory sentences and toasts.
+- Render monospace file or config previews with horizontal scrolling instead of mid-word wrapping in narrow panes, and provide a wider preview when lines commonly exceed the container width.
+
 ## Verification
 
 ```bash
