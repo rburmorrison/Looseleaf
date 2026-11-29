@@ -439,7 +439,7 @@ pub fn inspect_installed_profile_state_in_dir(
 }
 
 /// Entrypoint for the standalone elevated `looseleaf-apparmor-helper` CLI binary.
-#[must_use]
+#[must_use = "propagate the helper exit status from main"]
 pub fn run_helper_from_env() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run_privileged_helper(&args) {
