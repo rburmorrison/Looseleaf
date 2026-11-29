@@ -43,7 +43,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked --no-run
+          id -u tester >/dev/null 2>&1 || useradd -m -s /bin/bash tester
+          chown -R tester:tester "$CARGO_HOME" target
+          runuser -u tester -- env \
+            HOME=/home/tester \
+            PATH="$PATH" \
+            CARGO_HOME="$CARGO_HOME" \
+            RUSTUP_HOME="$RUSTUP_HOME" \
+            cargo test --workspace --locked --offline
 
       - name: Validate desktop entry
         run: desktop-file-validate data/io.github.rburmorrison.Looseleaf.desktop
