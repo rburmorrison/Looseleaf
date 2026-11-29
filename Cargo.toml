@@ -83,7 +83,7 @@ assets = [
     { source = "data/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg", mode = "644" },
     { source = "data/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg", dest = "/usr/share/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg", mode = "644" },
     { source = "data/polkit/io.github.looseleaf.apparmor.policy", dest = "/usr/share/polkit-1/actions/io.github.looseleaf.apparmor.policy", mode = "644" },
-    { source = "LICENSE", dest = "/usr/share/licenses/looseleaf/LICENSE", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/looseleaf/LICENSE", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]

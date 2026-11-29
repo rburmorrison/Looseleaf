@@ -53,6 +53,7 @@ jobs:
 
       - name: Smoke-test .deb package
         run: |
+          set -ex
           deb_count=$(find target/debian -maxdepth 1 -name '*.deb' | wc -l)
           test "$deb_count" -eq 1
           deb_path=$(find target/debian -maxdepth 1 -name '*.deb' | head -n 1)
@@ -130,6 +131,7 @@ jobs:
 
       - name: Smoke-test .rpm package
         run: |
+          set -ex
           rpm_count=$(find target/generate-rpm -maxdepth 1 -name '*.rpm' | wc -l)
           test "$rpm_count" -eq 1
           rpm_path=$(find target/generate-rpm -maxdepth 1 -name '*.rpm' | head -n 1)
