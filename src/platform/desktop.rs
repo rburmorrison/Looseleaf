@@ -1,12 +1,16 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::LooseleafError;
 use crate::core::image_probe::IconFormat;
+use crate::core::safety::sanitize_archive_relpath;
 use crate::core::types::AppId;
 use crate::platform::fs_ops::write_file_atomic;
 use crate::platform::paths::LooseleafPaths;
+
+const MAX_ICON_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Copies `source_icon` atomically into `paths.icons_dir/<app_id>.<ext>` and cleans stale extensions.
 ///
@@ -20,6 +24,15 @@ pub fn install_icon_file(
 ) -> Result<String, LooseleafError> {
     fs::create_dir_all(&paths.icons_dir)?;
 
+    let meta = fs::metadata(source_icon)?;
+    if !meta.is_file() || meta.len() > MAX_ICON_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "icon file must be a regular file within size limits",
+        )
+        .into());
+    }
+
     let bytes = fs::read(source_icon)?;
     let ext = IconFormat::from_path(source_icon)
         .or_else(|| IconFormat::sniff_from_bytes(&bytes))
@@ -29,6 +42,25 @@ pub fn install_icon_file(
     write_file_atomic(&paths.icons_dir.join(&file_name), &bytes)?;
     remove_other_app_icons(paths, app_id, Some(&file_name));
     Ok(file_name)
+}
+
+/// Resolves a manifest `icon_file_name` only when it stays strictly inside `paths.icons_dir`.
+#[must_use]
+pub fn resolve_managed_icon_path(paths: &LooseleafPaths, icon_file_name: &str) -> Option<PathBuf> {
+    let safe_rel = sanitize_archive_relpath(Path::new(icon_file_name)).ok()?;
+    if safe_rel.components().count() != 1 {
+        return None;
+    }
+
+    let candidate = paths.icons_dir.join(safe_rel);
+    let lstat = fs::symlink_metadata(&candidate).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.is_file() {
+        return None;
+    }
+
+    let canon_icons_dir = fs::canonicalize(&paths.icons_dir).ok()?;
+    let canon_icon = fs::canonicalize(&candidate).ok()?;
+    (canon_icon.starts_with(&canon_icons_dir) && canon_icon.is_file()).then_some(canon_icon)
 }
 
 /// Returns all managed icon file paths currently belonging to `app_id`.

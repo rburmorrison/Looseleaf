@@ -106,6 +106,21 @@ pub fn validate_symlink_target(
     Ok(stack.into_iter().collect())
 }
 
+/// Checks whether `key` is a valid POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+#[must_use]
+pub fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

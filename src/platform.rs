@@ -1,3 +1,4 @@
+pub mod apparmor;
 pub mod cli;
 pub mod desktop;
 pub mod fs_ops;

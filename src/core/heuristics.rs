@@ -612,6 +612,12 @@ fn normalized_name_targets(hints: &PackageHints) -> HashSet<String> {
     targets
 }
 
+/// Reports whether `file_name` matches a known runtime helper/sidecar binary name.
+#[must_use]
+pub fn is_helper_binary_name(file_name: &str) -> bool {
+    is_known_helper_binary(&file_name.to_ascii_lowercase())
+}
+
 fn is_known_helper_binary(lower_name: &str) -> bool {
     let stem = lower_name.split('.').next().unwrap_or(lower_name);
     HELPER_BINARY_NAMES.iter().any(|helper| {

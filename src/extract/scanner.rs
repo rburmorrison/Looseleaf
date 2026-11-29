@@ -15,7 +15,8 @@ use crate::core::heuristics::{
 use crate::core::image_probe::IconFormat;
 use crate::core::types::{ElectronPackageMetadata, EmbeddedDesktopMetadata};
 use crate::extract::{
-    CancelToken, cache_icon_candidate, inspect_asar_if_present, read_elf_program_headers,
+    CancelToken, IconCacheBudget, cache_icon_candidate, inspect_asar_if_present,
+    read_elf_program_headers,
 };
 
 const MAX_EXECUTABLE_SCAN_DEPTH: usize = 4;
@@ -34,6 +35,8 @@ pub struct DirectoryScanResult {
     pub desktop_entries: Vec<EmbeddedDesktopMetadata>,
     /// Optional Electron `package.json` metadata from `resources/app.asar`.
     pub electron_metadata: Option<ElectronPackageMetadata>,
+    /// Relative path to a discovered `chrome-sandbox` helper binary, if present.
+    pub chrome_sandbox_relpath: Option<String>,
 }
 
 /// Validated kind of a standalone single-file executable.
@@ -57,15 +60,24 @@ pub fn scan_directory_tree(
 ) -> Result<DirectoryScanResult, LooseleafError> {
     let canonical_root = fs::canonicalize(root)?;
     let mut result = DirectoryScanResult::default();
+    let mut icon_budget = IconCacheBudget::default();
 
-    walk_directory(&canonical_root, root, icon_out_dir, cancel, &mut result)?;
+    walk_directory(
+        &canonical_root,
+        root,
+        icon_out_dir,
+        cancel,
+        &mut icon_budget,
+        &mut result,
+    )?;
 
     let asar_path = root.join("resources/app.asar");
     if let Ok(meta) = fs::symlink_metadata(&asar_path)
         && meta.file_type().is_file()
         && let Ok(asar_canonical) = fs::canonicalize(&asar_path)
         && asar_canonical.starts_with(&canonical_root)
-        && let Some(asar_info) = inspect_asar_if_present(&asar_path, icon_out_dir, cancel)?
+        && let Some(asar_info) =
+            inspect_asar_if_present(&asar_path, icon_out_dir, cancel, &mut icon_budget)?
     {
         if result.electron_metadata.is_none() {
             result.electron_metadata = asar_info.package_metadata;
@@ -118,6 +130,7 @@ fn walk_directory(
     root: &Path,
     icon_out_dir: &Path,
     cancel: &CancelToken,
+    icon_budget: &mut IconCacheBudget,
     result: &mut DirectoryScanResult,
 ) -> Result<(), LooseleafError> {
     let walker = WalkDir::new(root)
@@ -179,6 +192,7 @@ fn walk_directory(
                 is_exec_pruned,
                 is_icon_pruned,
                 icon_out_dir,
+                icon_budget,
                 result,
             )?;
             continue;
@@ -196,6 +210,7 @@ fn walk_directory(
                 is_exec_pruned,
                 is_icon_pruned,
                 icon_out_dir,
+                icon_budget,
                 result,
             )?;
         }
@@ -217,6 +232,7 @@ fn inspect_regular_entry(
     is_exec_pruned: bool,
     is_icon_pruned: bool,
     icon_out_dir: &Path,
+    icon_budget: &mut IconCacheBudget,
     result: &mut DirectoryScanResult,
 ) -> Result<(), LooseleafError> {
     let file_len = meta.len();
@@ -232,6 +248,10 @@ fn inspect_regular_entry(
     }
 
     if current_depth <= MAX_EXECUTABLE_SCAN_DEPTH && !is_exec_pruned {
+        if file_name == "chrome-sandbox" && result.chrome_sandbox_relpath.is_none() {
+            result.chrome_sandbox_relpath = Some(rel_path.to_owned());
+        }
+
         let exec_bit = (meta.permissions().mode() & 0o111) != 0;
         if let Some(kind) = probe_executable_file(file_path, current_depth, exec_bit) {
             result.executables.push(RawExecutableCandidate {
@@ -245,9 +265,14 @@ fn inspect_regular_entry(
 
     if current_depth <= MAX_ICON_SCAN_DEPTH && !is_icon_pruned {
         let is_dir_icon = current_depth == 0 && file_name == ".DirIcon";
-        if let Some(candidate) =
-            collect_and_cache_icon(file_path, rel_path, file_len, is_dir_icon, icon_out_dir)?
-        {
+        if let Some(candidate) = collect_and_cache_icon(
+            file_path,
+            rel_path,
+            file_len,
+            is_dir_icon,
+            icon_out_dir,
+            icon_budget,
+        )? {
             result.icons.push(candidate);
         }
     }
@@ -261,8 +286,13 @@ fn collect_and_cache_icon(
     file_len: u64,
     is_dir_icon: bool,
     icon_out_dir: &Path,
+    icon_budget: &mut IconCacheBudget,
 ) -> Result<Option<RawIconCandidate>, LooseleafError> {
-    if file_len == 0 || file_len > MAX_ICON_FILE_BYTES {
+    if file_len == 0
+        || file_len > MAX_ICON_FILE_BYTES
+        || icon_budget.is_exhausted()
+        || !icon_budget.can_fit(file_len)
+    {
         return Ok(None);
     }
 
@@ -285,6 +315,7 @@ fn collect_and_cache_icon(
         &bytes,
         is_dir_icon,
         false,
+        icon_budget,
     )
 }
 
@@ -320,4 +351,21 @@ fn probe_executable_file(
     }
 
     None
+}
+
+/// Reports whether `path` is a regular file starting with a valid `#!` shebang line.
+pub(crate) fn file_starts_with_shebang(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut prefix = [0_u8; 256];
+    file.read(&mut prefix)
+        .is_ok_and(|count| count > 2 && has_shebang(&prefix[..count]))
 }

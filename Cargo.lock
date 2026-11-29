@@ -906,6 +906,7 @@ dependencies = [
  "jiff",
  "libadwaita",
  "liblzma",
+ "looseleaf-apparmor-helper",
  "serde",
  "serde_json",
  "shlex",
@@ -916,6 +917,14 @@ dependencies = [
  "walkdir",
  "zip",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "looseleaf-apparmor-helper"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

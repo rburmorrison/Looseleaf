@@ -63,6 +63,7 @@ mod tests {
         let dialog_xml = std::str::from_utf8(dialog_data.as_ref())
             .expect("Compiled install dialog template resource should be valid UTF-8");
         assert!(dialog_xml.contains("LooseleafInstallDialog"));
+        assert!(dialog_xml.contains("<property name=\"use-markup\">false</property>"));
 
         let style_data =
             gio::resources_lookup_data(STYLE_RESOURCE_PATH, gio::ResourceLookupFlags::NONE)

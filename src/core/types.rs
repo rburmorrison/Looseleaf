@@ -94,6 +94,18 @@ pub struct AppManifest {
     pub launch: LaunchConfig,
     /// Desktop entry, icon, and CLI exposure configuration.
     pub desktop: DesktopConfig,
+    /// Optional managed `AppArmor` profile metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apparmor: Option<AppArmorConfig>,
+}
+
+/// Managed `AppArmor` profile metadata persisted in `looseleaf.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppArmorConfig {
+    /// Filename inside `/etc/apparmor.d/` (always `looseleaf-<app-id>`).
+    pub profile_file_name: String,
+    /// Target executable path relative to `apps/<app-id>/` covered by the profile.
+    pub target_executable_relpath: String,
 }
 
 /// Launch configuration section in `looseleaf.toml`.

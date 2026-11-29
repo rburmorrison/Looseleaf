@@ -2,6 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::LooseleafError;
+use crate::core::apparmor::find_sandbox_sibling_elf;
+use crate::core::desktop_entry::{filter_discovered_mime_types, is_valid_mime_type};
 use crate::core::heuristics::{
     DiscoveredExecutableKind, PackageHints, RawExecutableCandidate, RawIconCandidate,
     default_cli_slug, derive_cli_slug, derive_display_name, derive_package_metadata,
@@ -9,20 +11,26 @@ use crate::core::heuristics::{
 };
 use crate::core::safety::sanitize_archive_relpath;
 use crate::core::types::{
-    AppManifest, ElectronPackageMetadata, EmbeddedDesktopMetadata, ManifestPackageKind,
+    AppId, AppManifest, ElectronPackageMetadata, EmbeddedDesktopMetadata, ManifestPackageKind,
 };
 use crate::core::update_match::{UpdateMatchQuery, find_existing_app_match};
 use crate::extract::CancelToken;
 use crate::extract::appimage::{DetectedAppImageKind, detect_appimage_kind, inspect_appimage};
 use crate::extract::archive::{ArchiveFormat, extract_archive_to_staging};
-use crate::extract::scanner::{StandaloneFileKind, inspect_standalone_file, scan_directory_tree};
+use crate::extract::scanner::{
+    StandaloneFileKind, file_starts_with_shebang, inspect_standalone_file, scan_directory_tree,
+};
+use crate::platform::apparmor::{
+    current_effective_uid, detect_host_apparmor_support, inspect_installed_profile_state,
+};
+use crate::platform::desktop::resolve_managed_icon_path;
 use crate::platform::fs_ops::{compute_dir_size_bytes, remove_any_path};
 use crate::platform::paths::LooseleafPaths;
 use crate::platform::store::{create_staging_dir, load_all_manifests};
 use crate::ui::install_model::{
     AppImagePayloadMode, EXISTING_ICON_ID, EnvironmentVariableEntry, ExecutableCandidate,
-    ExistingAppMatch, FALLBACK_ICON_ID, IconCandidate, IconSource, InstallFormPreset,
-    InstallInspectionDraft, InstallPackageKind, format_launch_arguments,
+    ExistingAppArmorDiskProfile, ExistingAppMatch, FALLBACK_ICON_ID, IconCandidate, IconSource,
+    InstallFormPreset, InstallInspectionDraft, InstallPackageKind, format_launch_arguments,
 };
 
 /// Completed inspection result holding the UI draft and ephemeral staging directory.
@@ -74,6 +82,8 @@ struct DiscoveredPackage {
     supports_unpacked_mode: bool,
     notice_message: Option<String>,
     single_file_kind: Option<StandaloneFileKind>,
+    chrome_sandbox_relpath: Option<String>,
+    sandbox_sibling_elf_relpath: Option<String>,
 }
 
 /// Passively inspects `source_path` (extracting archives once into staging) and builds an
@@ -103,84 +113,30 @@ pub fn inspect_package(
         return Err(LooseleafError::Cancelled);
     }
 
-    let best_desktop = select_best_desktop_entry(&discovered.desktop_entries);
+    let best_desktop = select_best_desktop_entry(&discovered.desktop_entries).cloned();
     let derived_meta = derive_package_metadata(
-        best_desktop,
+        best_desktop.as_ref(),
         discovered.electron_metadata.as_ref(),
         &source_display_name,
         discovered.unwrapped_dir_name.as_deref(),
     );
     let derived_slug = derive_cli_slug(&derived_meta.name);
 
-    let hints = PackageHints {
-        source_stem: derive_display_name(&source_display_name),
-        unwrapped_dir_name: discovered.unwrapped_dir_name,
-        derived_slug: derived_slug.clone(),
-        desktop_exec_basename: best_desktop.and_then(|d| d.exec_basename.clone()),
-        desktop_icon_name: best_desktop.and_then(|d| d.icon.clone()),
-        electron_name: discovered
-            .electron_metadata
-            .as_ref()
-            .and_then(|e| e.name.clone()),
-        electron_product_name: discovered
-            .electron_metadata
-            .as_ref()
-            .and_then(|e| e.product_name.clone()),
-    };
-
-    let executable_candidates = build_executable_candidates(
-        discovered.package_kind,
+    let mut draft = build_initial_inspection_draft(
+        paths,
+        source_path,
         &source_display_name,
-        &discovered.raw_executables,
-        discovered.single_file_kind,
-        &hints,
+        discovered,
+        best_desktop.as_ref(),
+        &derived_meta,
     );
-    let selected_executable = executable_candidates
-        .first()
-        .map(|candidate| candidate.relative_path.clone());
-
-    let mut notice_message = discovered.notice_message;
-    if discovered.package_kind.shows_executable_selector()
-        && executable_candidates.is_empty()
-        && notice_message.is_none()
-    {
-        notice_message = Some(
-            "No executable was auto-detected. Choose one manually before installing.".to_owned(),
-        );
-    }
-
-    let (icon_candidates, selected_icon_id) = build_icon_candidates(&discovered.raw_icons, &hints);
-
-    let mut draft = InstallInspectionDraft {
-        source_path: source_path.to_path_buf(),
-        source_display_name,
-        source_size_bytes: discovered.source_size_bytes,
-        package_kind: discovered.package_kind,
-        browse_root: discovered.browse_root,
-        supports_unpacked_mode: discovered.supports_unpacked_mode,
-        comment: derived_meta.comment,
-        executable_candidates,
-        icon_candidates,
-        existing_match: None,
-        detected_preset: InstallFormPreset {
-            app_name: derived_meta.name.clone(),
-            selected_icon_id,
-            selected_executable,
-            appimage_mode: AppImagePayloadMode::SingleFile,
-            launch_arguments_text: String::new(),
-            environment_variables: Vec::new(),
-            categories_text: derived_meta.categories,
-            startup_wm_class: derived_meta.startup_wm_class.clone(),
-            run_in_terminal: derived_meta.run_in_terminal,
-            cli_symlink_enabled: true,
-            cli_symlink_name: default_cli_slug(&derived_meta.name),
-            notice_message,
-        },
-        existing_preset: None,
-        mime_types: derived_meta.mime_types,
-    };
 
     let installed_manifests = load_all_manifests(paths);
+    draft.existing_app_ids = installed_manifests
+        .iter()
+        .map(|manifest| manifest.app_id.clone())
+        .collect();
+
     let match_query = UpdateMatchQuery {
         derived_slug,
         desktop_id_stem: derived_meta.desktop_id_stem,
@@ -200,6 +156,96 @@ pub fn inspect_package(
     })
 }
 
+fn build_initial_inspection_draft(
+    paths: &LooseleafPaths,
+    source_path: &Path,
+    source_display_name: &str,
+    discovered: DiscoveredPackage,
+    best_desktop: Option<&EmbeddedDesktopMetadata>,
+    derived_meta: &crate::core::heuristics::DerivedPackageMetadata,
+) -> InstallInspectionDraft {
+    let derived_slug = derive_cli_slug(&derived_meta.name);
+    let hints = PackageHints {
+        source_stem: derive_display_name(source_display_name),
+        unwrapped_dir_name: discovered.unwrapped_dir_name,
+        derived_slug,
+        desktop_exec_basename: best_desktop.and_then(|d| d.exec_basename.clone()),
+        desktop_icon_name: best_desktop.and_then(|d| d.icon.clone()),
+        electron_name: discovered
+            .electron_metadata
+            .as_ref()
+            .and_then(|e| e.name.clone()),
+        electron_product_name: discovered
+            .electron_metadata
+            .as_ref()
+            .and_then(|e| e.product_name.clone()),
+    };
+
+    let executable_candidates = build_executable_candidates(
+        discovered.package_kind,
+        source_display_name,
+        &discovered.raw_executables,
+        discovered.single_file_kind,
+        &hints,
+    );
+    let selected_executable = executable_candidates
+        .first()
+        .map(|candidate| candidate.relative_path.clone());
+
+    let mut notice_message = discovered.notice_message;
+    if discovered.package_kind.shows_executable_selector()
+        && executable_candidates.is_empty()
+        && notice_message.is_none()
+    {
+        notice_message = Some(
+            "No executable was auto-detected. Choose one manually before installing.".to_owned(),
+        );
+    }
+
+    let (icon_candidates, selected_icon_id) = build_icon_candidates(&discovered.raw_icons, &hints);
+    let detected_chromium_sandbox = discovered.chrome_sandbox_relpath.is_some();
+    let filtered_mime = filter_discovered_mime_types(&derived_meta.mime_types);
+
+    InstallInspectionDraft {
+        source_path: source_path.to_path_buf(),
+        source_display_name: source_display_name.to_owned(),
+        source_size_bytes: discovered.source_size_bytes,
+        package_kind: discovered.package_kind,
+        browse_root: discovered.browse_root,
+        supports_unpacked_mode: discovered.supports_unpacked_mode,
+        comment: derived_meta.comment.clone(),
+        executable_candidates,
+        icon_candidates,
+        existing_match: None,
+        detected_preset: InstallFormPreset {
+            app_name: derived_meta.name.clone(),
+            selected_icon_id,
+            selected_executable,
+            appimage_mode: AppImagePayloadMode::SingleFile,
+            launch_arguments_text: String::new(),
+            environment_variables: Vec::new(),
+            categories_text: derived_meta.categories.clone(),
+            startup_wm_class: derived_meta.startup_wm_class.clone(),
+            mime_types_text: filtered_mime.accepted.join("; "),
+            run_in_terminal: derived_meta.run_in_terminal,
+            cli_symlink_enabled: true,
+            cli_symlink_name: default_cli_slug(&derived_meta.name),
+            install_apparmor_profile: false,
+            notice_message,
+        },
+        existing_preset: None,
+        blocked_mime_types: filtered_mime.blocked,
+        host_apparmor_abi: detect_host_apparmor_support(),
+        owner_uid: current_effective_uid(),
+        apps_dir: canonicalize_longest_existing_prefix(&paths.apps_dir),
+        existing_app_ids: Vec::new(),
+        detected_chromium_sandbox,
+        chrome_sandbox_relpath: discovered.chrome_sandbox_relpath,
+        sandbox_sibling_elf_relpath: discovered.sandbox_sibling_elf_relpath,
+        existing_apparmor_profile: None,
+    }
+}
+
 fn discover_package(
     source_path: &Path,
     metadata: &fs::Metadata,
@@ -212,6 +258,10 @@ fn discover_package(
     if metadata.is_dir() {
         on_progress("Scanning application directory…");
         let scan = scan_directory_tree(source_path, &icon_cache_dir, cancel)?;
+        let sandbox_sibling_elf_relpath = scan
+            .chrome_sandbox_relpath
+            .as_deref()
+            .and_then(|rel| find_sandbox_sibling_elf(&scan.executables, rel));
         return Ok(DiscoveredPackage {
             package_kind: InstallPackageKind::Directory,
             source_size_bytes: Some(compute_dir_size_bytes(source_path)),
@@ -224,6 +274,8 @@ fn discover_package(
             supports_unpacked_mode: false,
             notice_message: None,
             single_file_kind: None,
+            chrome_sandbox_relpath: scan.chrome_sandbox_relpath,
+            sandbox_sibling_elf_relpath,
         });
     }
 
@@ -234,6 +286,10 @@ fn discover_package(
         on_progress("Scanning extracted files and icons…");
         let scan = scan_directory_tree(&staged.payload_dir, &icon_cache_dir, cancel)?;
         let size = compute_dir_size_bytes(&staged.payload_dir);
+        let sandbox_sibling_elf_relpath = scan
+            .chrome_sandbox_relpath
+            .as_deref()
+            .and_then(|rel| find_sandbox_sibling_elf(&scan.executables, rel));
 
         return Ok(DiscoveredPackage {
             package_kind: InstallPackageKind::Archive,
@@ -247,6 +303,8 @@ fn discover_package(
             supports_unpacked_mode: false,
             notice_message: None,
             single_file_kind: None,
+            chrome_sandbox_relpath: scan.chrome_sandbox_relpath,
+            sandbox_sibling_elf_relpath,
         });
     }
 
@@ -274,6 +332,8 @@ fn discover_package(
             supports_unpacked_mode: !inspected.is_type1_legacy,
             notice_message: inspected.notice,
             single_file_kind: None,
+            chrome_sandbox_relpath: inspected.chrome_sandbox_relpath,
+            sandbox_sibling_elf_relpath: inspected.sandbox_sibling_elf_relpath,
         });
     }
 
@@ -291,6 +351,8 @@ fn discover_package(
         supports_unpacked_mode: false,
         notice_message: None,
         single_file_kind: Some(kind),
+        chrome_sandbox_relpath: None,
+        sandbox_sibling_elf_relpath: None,
     })
 }
 
@@ -313,6 +375,7 @@ fn build_executable_candidates(
                     ExecutableCandidate {
                         display_label: format!("{} ({badge})", ranked.relative_path),
                         relative_path: ranked.relative_path,
+                        is_script: ranked.kind == DiscoveredExecutableKind::Script,
                     }
                 })
                 .collect()
@@ -320,15 +383,15 @@ fn build_executable_candidates(
         InstallPackageKind::AppImage => vec![ExecutableCandidate {
             relative_path: source_display_name.to_owned(),
             display_label: format!("{source_display_name} (AppImage)"),
+            is_script: false,
         }],
         InstallPackageKind::StandaloneBinary => {
-            let badge = match single_file_kind {
-                Some(StandaloneFileKind::ShebangScript) => "Script",
-                Some(StandaloneFileKind::ElfExecutable) | None => "ELF",
-            };
+            let is_script = single_file_kind == Some(StandaloneFileKind::ShebangScript);
+            let badge = if is_script { "Script" } else { "ELF" };
             vec![ExecutableCandidate {
                 relative_path: source_display_name.to_owned(),
                 display_label: format!("{source_display_name} ({badge})"),
+                is_script,
             }]
         }
     }
@@ -368,19 +431,18 @@ fn apply_existing_match_to_draft(
     draft: &mut InstallInspectionDraft,
 ) {
     let mut selected_icon_id = draft.detected_preset.selected_icon_id.clone();
-    if let Some(icon_file_name) = &manifest.desktop.icon_file_name {
-        let existing_icon_path = paths.icons_dir.join(icon_file_name);
-        if existing_icon_path.is_file() {
-            draft.icon_candidates.insert(
-                0,
-                IconCandidate {
-                    id: EXISTING_ICON_ID.to_owned(),
-                    source: IconSource::File(existing_icon_path),
-                    caption: "Current".to_owned(),
-                },
-            );
-            EXISTING_ICON_ID.clone_into(&mut selected_icon_id);
-        }
+    if let Some(icon_file_name) = &manifest.desktop.icon_file_name
+        && let Some(existing_icon_path) = resolve_managed_icon_path(paths, icon_file_name)
+    {
+        draft.icon_candidates.insert(
+            0,
+            IconCandidate {
+                id: EXISTING_ICON_ID.to_owned(),
+                source: IconSource::File(existing_icon_path),
+                caption: "Current".to_owned(),
+            },
+        );
+        EXISTING_ICON_ID.clone_into(&mut selected_icon_id);
     }
 
     let mut notice_message = None;
@@ -401,15 +463,17 @@ fn apply_existing_match_to_draft(
                 .iter()
                 .any(|item| item.relative_path == rel_str)
             {
+                let is_script = file_starts_with_shebang(&draft.browse_root.join(&rel));
                 draft.executable_candidates.push(ExecutableCandidate {
                     relative_path: rel_str.clone(),
                     display_label: format!("{rel_str} (Saved)"),
+                    is_script,
                 });
             }
             Some(rel_str)
         } else {
             notice_message = Some(format!(
-                "Previous executable “{saved_rel}” was not found in this release; verify the new target."
+                "Previous executable “{saved_rel}” was not found in this release. Verify the new target."
             ));
             draft.detected_preset.selected_executable.clone()
         }
@@ -440,6 +504,15 @@ fn apply_existing_match_to_draft(
         _ => (false, default_cli_slug(&manifest.name)),
     };
 
+    let saved_mime_types: Vec<String> = manifest
+        .desktop
+        .mime_types
+        .iter()
+        .map(|item| item.trim().to_owned())
+        .filter(|item| is_valid_mime_type(item))
+        .collect();
+
+    draft.existing_apparmor_profile = inspect_existing_apparmor_profile(paths, manifest);
     draft.existing_match = Some(ExistingAppMatch {
         app_id: manifest.app_id.clone(),
         display_name: manifest.name.clone(),
@@ -457,9 +530,72 @@ fn apply_existing_match_to_draft(
             .startup_wm_class
             .clone()
             .unwrap_or_default(),
+        mime_types_text: saved_mime_types.join("; "),
         run_in_terminal: manifest.launch.terminal,
         cli_symlink_enabled,
         cli_symlink_name,
+        install_apparmor_profile: false,
         notice_message,
     });
+}
+
+fn inspect_existing_apparmor_profile(
+    paths: &LooseleafPaths,
+    manifest: &AppManifest,
+) -> Option<ExistingAppArmorDiskProfile> {
+    let app_id = AppId::parse(&manifest.app_id).ok()?;
+    let owner_uid = current_effective_uid();
+    let app_dir = paths.apps_dir.join(app_id.as_str());
+    let expected_rel = manifest
+        .apparmor
+        .as_ref()
+        .map_or(manifest.launch.executable_relpath.as_str(), |cfg| {
+            cfg.target_executable_relpath.as_str()
+        });
+    let safe_rel = sanitize_archive_relpath(Path::new(expected_rel)).ok()?;
+    let canon_app_dir = fs::canonicalize(&app_dir).ok()?;
+    let expected_abs = fs::canonicalize(app_dir.join(safe_rel))
+        .ok()
+        .filter(|resolved| resolved.starts_with(&canon_app_dir))
+        .unwrap_or_else(|| canon_app_dir.join(expected_rel));
+
+    let disk_state = inspect_installed_profile_state(&app_id, owner_uid, &expected_abs);
+    match disk_state {
+        crate::core::apparmor::AppArmorManagedState::NotInstalled => None,
+        crate::core::apparmor::AppArmorManagedState::InstalledCurrent => {
+            Some(ExistingAppArmorDiskProfile::LooseleafOwned {
+                target_abs_path: Some(expected_abs.to_string_lossy().into_owned()),
+            })
+        }
+        crate::core::apparmor::AppArmorManagedState::InstalledStale { current_target } => {
+            Some(ExistingAppArmorDiskProfile::LooseleafOwned {
+                target_abs_path: (!current_target.is_empty()).then_some(current_target),
+            })
+        }
+        crate::core::apparmor::AppArmorManagedState::UnownedConflict => {
+            Some(ExistingAppArmorDiskProfile::UnownedConflict)
+        }
+    }
+}
+
+fn canonicalize_longest_existing_prefix(path: &Path) -> PathBuf {
+    let mut suffix = Vec::new();
+    let mut current = path.to_path_buf();
+
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return path.to_path_buf();
+        };
+        current = parent.to_path_buf();
+    }
+
+    let mut resolved = fs::canonicalize(&current).unwrap_or(current);
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
 }

@@ -7,16 +7,27 @@ use gtk4::{gdk, gio, glib, subclass::prelude::*};
 use libadwaita as adw;
 
 use crate::LooseleafError;
+use crate::app_service::apparmor::{
+    InstalledAppAppArmorSummary, apply_apparmor_profile_for_installed_app,
+    inspect_installed_app_apparmor, launch_installed_app,
+    remove_apparmor_profile_for_installed_app,
+};
 use crate::app_service::inspect::{StagedInspection, inspect_package};
 use crate::app_service::install::{InstallOutcome, InstallProgress, execute_install};
+use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::core::heuristics::path_display_name;
-use crate::core::types::AppManifest;
+use crate::core::types::{AppManifest, ManifestPackageKind};
 use crate::extract::CancelToken;
 use crate::platform::cli::ensure_cli_target_available;
+use crate::platform::desktop::resolve_managed_icon_path;
 use crate::platform::fs_ops::remove_any_path;
 use crate::platform::paths::LooseleafPaths;
-use crate::ui::install_model::{InstallDialogStage, InstallRequest};
-use crate::ui::{LibraryViewState, LooseleafInstallDialog};
+use crate::platform::store::load_all_manifests;
+use crate::ui::install_model::{InstallDialogStage, InstallRequest, format_byte_size};
+use crate::ui::{
+    LibraryViewState, LooseleafInstallDialog, present_apparmor_preview_dialog,
+    update_apparmor_preview_label,
+};
 
 const APPIMAGE_PATTERNS: &[&str] = &["*.AppImage", "*.appimage"];
 const ARCHIVE_PATTERNS: &[&str] = &[
@@ -47,11 +58,14 @@ struct ActiveInstallSession {
 }
 
 mod imp {
+    use std::cell::{Cell, RefCell};
+
     use adw::subclass::prelude::*;
     use gtk4::CompositeTemplate;
     use gtk4::{glib, prelude::*, subclass::prelude::*};
     use libadwaita as adw;
 
+    use crate::core::types::AppManifest;
     use crate::ui::LibraryViewState;
 
     #[derive(Debug, Default, CompositeTemplate)]
@@ -70,7 +84,55 @@ mod imp {
         #[template_child]
         pub search_bar: TemplateChild<gtk4::SearchBar>,
         #[template_child]
+        pub search_entry: TemplateChild<gtk4::SearchEntry>,
+        #[template_child]
         pub content_stack: TemplateChild<gtk4::Stack>,
+        #[template_child]
+        pub library_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub library_list_box: TemplateChild<gtk4::ListBox>,
+        #[template_child]
+        pub search_empty_page: TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub inspector_title: TemplateChild<adw::WindowTitle>,
+        #[template_child]
+        pub inspector_close_button: TemplateChild<gtk4::Button>,
+        #[template_child]
+        pub inspector_icon: TemplateChild<gtk4::Image>,
+        #[template_child]
+        pub inspector_name: TemplateChild<gtk4::Label>,
+        #[template_child]
+        pub inspector_meta: TemplateChild<gtk4::Label>,
+        #[template_child]
+        pub inspector_launch_button: TemplateChild<gtk4::Button>,
+        #[template_child]
+        pub inspector_exec_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub inspector_cli_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub inspector_apparmor_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub inspector_apparmor_status_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub inspector_apparmor_preview_expander: TemplateChild<adw::ExpanderRow>,
+        #[template_child]
+        pub inspector_apparmor_expand_button: TemplateChild<gtk4::Button>,
+        #[template_child]
+        pub inspector_apparmor_copy_button: TemplateChild<gtk4::Button>,
+        #[template_child]
+        pub inspector_apparmor_preview_label: TemplateChild<gtk4::Label>,
+        #[template_child]
+        pub inspector_apparmor_actions_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub inspector_apparmor_spinner: TemplateChild<adw::Spinner>,
+        #[template_child]
+        pub inspector_apparmor_apply_button: TemplateChild<gtk4::Button>,
+        #[template_child]
+        pub inspector_apparmor_remove_button: TemplateChild<gtk4::Button>,
+
+        pub manifests: RefCell<Vec<AppManifest>>,
+        pub selected_app_id: RefCell<Option<String>>,
+        pub apparmor_busy: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -100,8 +162,10 @@ mod imp {
 
             let window = self.obj();
             window.register_install_actions();
+            window.connect_library_signals();
             window.setup_drop_target();
             window.apply_view_state(LibraryViewState::Empty);
+            window.reload_library();
         }
     }
 
@@ -144,7 +208,494 @@ impl LooseleafWindow {
 
     /// Displays an informational toast notification over the main window.
     pub fn show_toast(&self, title: &str) {
-        self.imp().toast_overlay.add_toast(adw::Toast::new(title));
+        self.imp()
+            .toast_overlay
+            .add_toast(adw::Toast::builder().title(title).use_markup(false).build());
+    }
+
+    /// Reloads installed application manifests from disk and refreshes the library and inspector.
+    pub fn reload_library(&self) {
+        let Ok(paths) = LooseleafPaths::from_xdg() else {
+            self.imp().manifests.borrow_mut().clear();
+            self.apply_view_state(LibraryViewState::Empty);
+            self.imp().split_view.set_show_sidebar(false);
+            return;
+        };
+
+        let manifests = load_all_manifests(&paths);
+        let is_empty = manifests.is_empty();
+        *self.imp().manifests.borrow_mut() = manifests;
+
+        if is_empty {
+            self.apply_view_state(LibraryViewState::Empty);
+            self.imp().split_view.set_show_sidebar(false);
+            *self.imp().selected_app_id.borrow_mut() = None;
+            return;
+        }
+
+        self.apply_view_state(LibraryViewState::Populated);
+        self.rebuild_library_rows(&paths);
+
+        let selected_id = self.imp().selected_app_id.borrow().clone();
+        if let Some(app_id) = selected_id {
+            self.refresh_inspector_for_app(&paths, &app_id);
+        }
+    }
+
+    fn connect_library_signals(&self) {
+        let imp = self.imp();
+
+        imp.search_entry.connect_search_changed(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                if let Ok(paths) = LooseleafPaths::from_xdg() {
+                    window.rebuild_library_rows(&paths);
+                }
+            }
+        ));
+
+        imp.inspector_close_button.connect_clicked(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.imp().split_view.set_show_sidebar(false);
+                *window.imp().selected_app_id.borrow_mut() = None;
+            }
+        ));
+
+        imp.inspector_launch_button.connect_clicked(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.launch_selected_app();
+            }
+        ));
+
+        imp.inspector_apparmor_expand_button
+            .connect_clicked(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_| {
+                    let imp = window.imp();
+                    let text = imp.inspector_apparmor_preview_label.text();
+                    if !text.is_empty() {
+                        let path = imp
+                            .inspector_apparmor_preview_expander
+                            .subtitle()
+                            .to_string();
+                        present_apparmor_preview_dialog(&window, &path, &text);
+                    }
+                }
+            ));
+
+        imp.inspector_apparmor_copy_button
+            .connect_clicked(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_| {
+                    let text = window.imp().inspector_apparmor_preview_label.text();
+                    if !text.is_empty() {
+                        window.clipboard().set_text(&text);
+                        window.show_toast("Copied AppArmor profile to clipboard");
+                    }
+                }
+            ));
+
+        imp.inspector_apparmor_apply_button
+            .connect_clicked(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_| {
+                    window.trigger_selected_apparmor_apply();
+                }
+            ));
+
+        imp.inspector_apparmor_remove_button
+            .connect_clicked(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_| {
+                    window.confirm_selected_apparmor_remove();
+                }
+            ));
+    }
+
+    fn rebuild_library_rows(&self, paths: &LooseleafPaths) {
+        let imp = self.imp();
+        imp.library_list_box.remove_all();
+
+        let query = imp.search_entry.text().trim().to_ascii_lowercase();
+        let manifests = imp.manifests.borrow().clone();
+        let total_count = manifests.len();
+
+        let filtered: Vec<AppManifest> = manifests
+            .into_iter()
+            .filter(|manifest| {
+                query.is_empty()
+                    || manifest.name.to_ascii_lowercase().contains(&query)
+                    || manifest.app_id.to_ascii_lowercase().contains(&query)
+                    || manifest
+                        .desktop
+                        .cli_symlink_name
+                        .as_deref()
+                        .is_some_and(|cmd| cmd.to_ascii_lowercase().contains(&query))
+            })
+            .collect();
+
+        imp.library_group
+            .set_title(&format!("Installed Applications ({total_count})"));
+        imp.library_group.set_visible(!filtered.is_empty());
+        imp.search_empty_page.set_visible(filtered.is_empty());
+
+        for manifest in filtered {
+            let row = self.create_library_row(paths, &manifest);
+            imp.library_list_box.append(&row);
+        }
+    }
+
+    fn create_library_row(&self, paths: &LooseleafPaths, manifest: &AppManifest) -> adw::ActionRow {
+        let mut subtitle = format!(
+            "{} · {}",
+            package_kind_label(manifest.package_kind),
+            format_byte_size(manifest.size_bytes)
+        );
+        if manifest.apparmor.is_some() {
+            subtitle.push_str(" · AppArmor");
+        }
+
+        let row = adw::ActionRow::builder()
+            .title(&manifest.name)
+            .subtitle(&subtitle)
+            .use_markup(false)
+            .activatable(true)
+            .build();
+
+        let icon = gtk4::Image::builder().pixel_size(32).build();
+        apply_manifest_icon(&icon, paths, manifest);
+        row.add_prefix(&icon);
+
+        let launch_button = gtk4::Button::builder()
+            .label("Launch")
+            .valign(gtk4::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        let launch_manifest = manifest.clone();
+        let launch_paths = paths.clone();
+        launch_button.connect_clicked(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                if let Err(err) = launch_installed_app(&launch_paths, &launch_manifest) {
+                    window.show_toast(&err.to_string());
+                }
+            }
+        ));
+        row.add_suffix(&launch_button);
+
+        let chevron = gtk4::Image::builder()
+            .icon_name("go-next-symbolic")
+            .valign(gtk4::Align::Center)
+            .css_classes(["dim-label"])
+            .build();
+        row.add_suffix(&chevron);
+
+        let app_id = manifest.app_id.clone();
+        row.connect_activated(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| {
+                window.select_app(&app_id);
+            }
+        ));
+
+        row
+    }
+
+    fn select_app(&self, app_id: &str) {
+        let Ok(paths) = LooseleafPaths::from_xdg() else {
+            return;
+        };
+
+        let currently_open = self.imp().split_view.shows_sidebar()
+            && self.imp().selected_app_id.borrow().as_deref() == Some(app_id);
+        if currently_open {
+            self.imp().split_view.set_show_sidebar(false);
+            *self.imp().selected_app_id.borrow_mut() = None;
+            return;
+        }
+
+        *self.imp().selected_app_id.borrow_mut() = Some(app_id.to_owned());
+        self.refresh_inspector_for_app(&paths, app_id);
+    }
+
+    fn selected_manifest(&self) -> Option<AppManifest> {
+        let selected_id = self.imp().selected_app_id.borrow().clone()?;
+        self.imp()
+            .manifests
+            .borrow()
+            .iter()
+            .find(|manifest| manifest.app_id == selected_id)
+            .cloned()
+    }
+
+    fn refresh_inspector_for_app(&self, paths: &LooseleafPaths, app_id: &str) {
+        let imp = self.imp();
+        let maybe_manifest = imp
+            .manifests
+            .borrow()
+            .iter()
+            .find(|manifest| manifest.app_id == app_id)
+            .cloned();
+
+        let Some(manifest) = maybe_manifest else {
+            imp.split_view.set_show_sidebar(false);
+            *imp.selected_app_id.borrow_mut() = None;
+            return;
+        };
+
+        imp.inspector_title.set_title(&manifest.name);
+        imp.inspector_name.set_text(&manifest.name);
+        imp.inspector_meta.set_text(&format!(
+            "{} · {}",
+            package_kind_label(manifest.package_kind),
+            format_byte_size(manifest.size_bytes)
+        ));
+        apply_manifest_icon(&imp.inspector_icon, paths, &manifest);
+
+        imp.inspector_exec_row
+            .set_subtitle(&manifest.launch.executable_relpath);
+        match &manifest.desktop.cli_symlink_name {
+            Some(cmd) if !cmd.is_empty() => {
+                imp.inspector_cli_row.set_visible(true);
+                imp.inspector_cli_row.set_subtitle(cmd);
+            }
+            _ => {
+                imp.inspector_cli_row.set_visible(false);
+            }
+        }
+
+        let summary = inspect_installed_app_apparmor(paths, &manifest);
+        self.apply_inspector_apparmor_summary(&summary);
+        imp.split_view.set_show_sidebar(true);
+    }
+
+    fn apply_inspector_apparmor_summary(&self, summary: &InstalledAppAppArmorSummary) {
+        let imp = self.imp();
+        if summary.host_abi.is_none() {
+            imp.inspector_apparmor_group.set_visible(false);
+            return;
+        }
+
+        imp.inspector_apparmor_group.set_visible(true);
+        let profile_display = summary.profile_path.to_string_lossy().into_owned();
+        imp.inspector_apparmor_preview_expander
+            .set_subtitle(&profile_display);
+
+        update_apparmor_preview_label(
+            &imp.inspector_apparmor_preview_label,
+            &imp.inspector_apparmor_copy_button,
+            &imp.inspector_apparmor_expand_button,
+            summary.preview_text.as_deref().map_err(String::as_str),
+        );
+
+        let busy = imp.apparmor_busy.get();
+        imp.inspector_apparmor_spinner.set_visible(busy);
+
+        let can_target = matches!(
+            summary.target_resolution,
+            AppArmorTargetResolution::Executable { .. }
+        );
+        match &summary.state {
+            AppArmorManagedState::NotInstalled => {
+                let status = if summary.detected_chromium_sandbox {
+                    "Not Installed (Chromium Sandbox Detected)"
+                } else {
+                    "Not Installed"
+                };
+                imp.inspector_apparmor_status_row.set_subtitle(status);
+                imp.inspector_apparmor_apply_button
+                    .set_label("Add Profile…");
+                imp.inspector_apparmor_apply_button.set_visible(true);
+                imp.inspector_apparmor_apply_button
+                    .set_sensitive(!busy && can_target);
+                imp.inspector_apparmor_remove_button.set_visible(false);
+            }
+            AppArmorManagedState::InstalledCurrent => {
+                imp.inspector_apparmor_status_row
+                    .set_subtitle("Active (Current Executable)");
+                imp.inspector_apparmor_apply_button.set_visible(false);
+                imp.inspector_apparmor_remove_button.set_visible(true);
+                imp.inspector_apparmor_remove_button.set_sensitive(!busy);
+            }
+            AppArmorManagedState::InstalledStale { .. } => {
+                imp.inspector_apparmor_status_row
+                    .set_subtitle("Needs Update (Points to Older Executable)");
+                imp.inspector_apparmor_apply_button
+                    .set_label("Update Profile…");
+                imp.inspector_apparmor_apply_button.set_visible(true);
+                imp.inspector_apparmor_apply_button
+                    .set_sensitive(!busy && can_target);
+                imp.inspector_apparmor_remove_button.set_visible(true);
+                imp.inspector_apparmor_remove_button.set_sensitive(!busy);
+            }
+            AppArmorManagedState::UnownedConflict => {
+                imp.inspector_apparmor_status_row
+                    .set_subtitle("Conflict (File Not Managed by Looseleaf)");
+                imp.inspector_apparmor_apply_button.set_visible(false);
+                imp.inspector_apparmor_remove_button.set_visible(false);
+            }
+        }
+    }
+
+    fn launch_selected_app(&self) {
+        let Some(manifest) = self.selected_manifest() else {
+            return;
+        };
+        let Ok(paths) = LooseleafPaths::from_xdg() else {
+            return;
+        };
+        if let Err(err) = launch_installed_app(&paths, &manifest) {
+            self.show_toast(&err.to_string());
+        }
+    }
+
+    fn set_apparmor_busy(&self, busy: bool) {
+        let imp = self.imp();
+        imp.apparmor_busy.set(busy);
+        imp.inspector_apparmor_spinner.set_visible(busy);
+        if busy {
+            imp.inspector_apparmor_apply_button.set_sensitive(false);
+            imp.inspector_apparmor_remove_button.set_sensitive(false);
+        } else if let (Ok(paths), Some(app_id)) = (
+            LooseleafPaths::from_xdg(),
+            imp.selected_app_id.borrow().clone(),
+        ) {
+            self.refresh_inspector_for_app(&paths, &app_id);
+        }
+    }
+
+    fn trigger_selected_apparmor_apply(&self) {
+        if self.imp().apparmor_busy.get() {
+            return;
+        }
+        let Some(manifest) = self.selected_manifest() else {
+            return;
+        };
+        let Ok(paths) = LooseleafPaths::from_xdg() else {
+            return;
+        };
+
+        self.set_apparmor_busy(true);
+        let (tx, rx) = async_channel::unbounded::<Result<AppManifest, LooseleafError>>();
+
+        std::thread::spawn(move || {
+            let result = apply_apparmor_profile_for_installed_app(&paths, &manifest);
+            let _ = tx.send_blocking(result);
+        });
+
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                if let Ok(result) = rx.recv().await {
+                    window.set_apparmor_busy(false);
+                    match result {
+                        Ok(updated) => {
+                            window.show_toast(&format!(
+                                "AppArmor profile active for {}",
+                                updated.name
+                            ));
+                            window.reload_library();
+                        }
+                        Err(LooseleafError::Cancelled) => {
+                            window.show_toast("Administrator authentication cancelled");
+                        }
+                        Err(err) => {
+                            window.show_toast(&err.to_string());
+                        }
+                    }
+                }
+            }
+        ));
+    }
+
+    fn confirm_selected_apparmor_remove(&self) {
+        if self.imp().apparmor_busy.get() {
+            return;
+        }
+        let Some(manifest) = self.selected_manifest() else {
+            return;
+        };
+        let Ok(paths) = LooseleafPaths::from_xdg() else {
+            return;
+        };
+
+        let summary = inspect_installed_app_apparmor(&paths, &manifest);
+        let dialog = adw::AlertDialog::builder()
+            .heading("Remove AppArmor Profile?")
+            .body(format!(
+                "This will ask for administrator authentication to unload and delete {}.",
+                summary.profile_path.display()
+            ))
+            .build();
+        dialog.add_responses(&[("cancel", "Cancel"), ("remove", "Remove Profile")]);
+        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+
+        dialog.connect_response(
+            None,
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_, response| {
+                    if response == "remove" {
+                        window.trigger_selected_apparmor_remove(manifest.clone(), paths.clone());
+                    }
+                }
+            ),
+        );
+        dialog.present(Some(self));
+    }
+
+    fn trigger_selected_apparmor_remove(&self, manifest: AppManifest, paths: LooseleafPaths) {
+        if self.imp().apparmor_busy.get() {
+            return;
+        }
+
+        self.set_apparmor_busy(true);
+        let (tx, rx) = async_channel::unbounded::<Result<AppManifest, LooseleafError>>();
+
+        std::thread::spawn(move || {
+            let result = remove_apparmor_profile_for_installed_app(&paths, &manifest);
+            let _ = tx.send_blocking(result);
+        });
+
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                if let Ok(result) = rx.recv().await {
+                    window.set_apparmor_busy(false);
+                    match result {
+                        Ok(updated) => {
+                            window.show_toast(&format!(
+                                "Removed AppArmor profile for {}",
+                                updated.name
+                            ));
+                            window.reload_library();
+                        }
+                        Err(LooseleafError::Cancelled) => {
+                            window.show_toast("Administrator authentication cancelled");
+                        }
+                        Err(err) => {
+                            window.show_toast(&err.to_string());
+                        }
+                    }
+                }
+            }
+        ));
     }
 
     /// Opens the installation sheet initialized from `path` using background inspection and install.
@@ -463,6 +1014,7 @@ fn spawn_install_worker(
                     InstallWorkerEvent::Finished(Ok(outcome)) => {
                         dialog.mark_submitted();
                         dialog.close();
+                        window.reload_library();
 
                         let verb = if outcome.was_update {
                             "Updated"
@@ -499,4 +1051,24 @@ fn build_pattern_filter(name: &str, groups: &[&[&str]]) -> gtk4::FileFilter {
         }
     }
     filter
+}
+
+const fn package_kind_label(kind: ManifestPackageKind) -> &'static str {
+    match kind {
+        ManifestPackageKind::AppImage => "AppImage",
+        ManifestPackageKind::AppImageUnpacked => "AppImage (Unpacked)",
+        ManifestPackageKind::Directory => "Directory",
+        ManifestPackageKind::Binary => "Executable",
+    }
+}
+
+fn apply_manifest_icon(image: &gtk4::Image, paths: &LooseleafPaths, manifest: &AppManifest) {
+    if let Some(icon_name) = &manifest.desktop.icon_file_name
+        && let Some(canon_icon) = resolve_managed_icon_path(paths, icon_name)
+        && let Ok(texture) = gdk::Texture::from_file(&gio::File::for_path(&canon_icon))
+    {
+        image.set_paintable(Some(&texture));
+        return;
+    }
+    image.set_icon_name(Some("application-x-executable-symbolic"));
 }

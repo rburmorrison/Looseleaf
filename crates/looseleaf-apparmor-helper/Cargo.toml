@@ -1,0 +1,11 @@
+[package]
+name = "looseleaf-apparmor-helper"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+tempfile = "3.27.0"
+thiserror = "2.0.21"

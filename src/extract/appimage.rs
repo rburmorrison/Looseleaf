@@ -9,15 +9,17 @@ use backhand::{FilesystemReader, InnerNode, SquashfsFileReader};
 use crate::LooseleafError;
 use crate::core::desktop_entry::parse_desktop_entry;
 use crate::core::elf::{
-    AppImageMagic, compute_elf_end_offset, is_valid_squashfs_v4_superblock, parse_elf_header,
+    AppImageMagic, ElfClassification, classify_from_program_headers, compute_elf_end_offset,
+    is_valid_squashfs_v4_superblock, parse_elf_header,
 };
-use crate::core::heuristics::RawIconCandidate;
+use crate::core::heuristics::{RawIconCandidate, is_helper_binary_name};
 use crate::core::image_probe::IconFormat;
-use crate::core::safety::{sanitize_archive_relpath, validate_symlink_target};
+use crate::core::safety::{PathSafetyError, sanitize_archive_relpath, validate_symlink_target};
 use crate::core::types::EmbeddedDesktopMetadata;
 use crate::extract::{
-    CancelToken, cache_icon_candidate, copy_with_cancel, create_validated_symlink,
-    ensure_no_symlink_ancestors, prepare_output_path, read_elf_program_headers,
+    CancelToken, ExtractionBudget, IconCacheBudget, cache_icon_candidate,
+    copy_with_cancel_and_budget, create_validated_symlink, ensure_no_symlink_ancestors,
+    prepare_output_path, read_elf_program_headers, verify_all_symlinks_contained,
 };
 
 const MAX_DESKTOP_FILE_BYTES: usize = 256 * 1024;
@@ -49,6 +51,10 @@ pub struct AppImageInspection {
     pub desktop_entries: Vec<EmbeddedDesktopMetadata>,
     /// Discovered icon candidates cached into the staging icons directory.
     pub icons: Vec<RawIconCandidate>,
+    /// Relative path to a discovered `chrome-sandbox` helper inside the `SquashFS`, if present.
+    pub chrome_sandbox_relpath: Option<String>,
+    /// Relative path to a non-helper sibling ELF executable next to `chrome-sandbox`, if present.
+    pub sandbox_sibling_elf_relpath: Option<String>,
 }
 
 struct SquashfsIconCandidate {
@@ -115,6 +121,8 @@ pub fn inspect_appimage(
                 ),
                 desktop_entries: Vec::new(),
                 icons: Vec::new(),
+                chrome_sandbox_relpath: None,
+                sandbox_sibling_elf_relpath: None,
             });
         }
         DetectedAppImageKind::NotAppImage => {
@@ -138,13 +146,114 @@ pub fn inspect_appimage(
         icon_out_dir,
         cancel,
     )?;
+    let (chrome_sandbox_relpath, sandbox_sibling_elf_relpath) =
+        detect_squashfs_chromium_sandbox(&filesystem, &files_by_relpath, cancel)?;
 
     Ok(AppImageInspection {
         is_type1_legacy: false,
         notice: None,
         desktop_entries,
         icons,
+        chrome_sandbox_relpath,
+        sandbox_sibling_elf_relpath,
     })
+}
+
+fn detect_squashfs_chromium_sandbox(
+    filesystem: &FilesystemReader<'_>,
+    files: &HashMap<PathBuf, &SquashfsFileReader>,
+    cancel: &CancelToken,
+) -> Result<(Option<String>, Option<String>), LooseleafError> {
+    const MAX_SANDBOX_SIBLING_PROBES: usize = 256;
+    const MAX_ELF_PHDR_READ_BYTES: usize = 128 * 1024;
+
+    let mut sandbox_paths: Vec<&PathBuf> = files
+        .keys()
+        .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("chrome-sandbox"))
+        .collect();
+    sandbox_paths.sort();
+
+    let Some(sandbox_path) = sandbox_paths.first().copied() else {
+        return Ok((None, None));
+    };
+    let sandbox_rel = sandbox_path.to_string_lossy().replace('\\', "/");
+    let sandbox_parent = sandbox_path.parent();
+
+    let mut sibling_candidates: Vec<&PathBuf> = files
+        .keys()
+        .filter(|path| path.parent() == sandbox_parent)
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            let lower = name.to_ascii_lowercase();
+            let is_so = Path::new(&lower)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("so"));
+            !is_helper_binary_name(name)
+                && !is_so
+                && !lower.contains(".so.")
+                && !matches!(
+                    Path::new(&lower).extension().and_then(|e| e.to_str()),
+                    Some("pak" | "bin" | "dat" | "json" | "png" | "svg" | "desktop" | "txt")
+                )
+        })
+        .collect();
+    sibling_candidates.sort();
+
+    let mut sibling_elf = None;
+    for candidate in sibling_candidates
+        .into_iter()
+        .take(MAX_SANDBOX_SIBLING_PROBES)
+    {
+        if cancel.is_cancelled() {
+            return Err(LooseleafError::Cancelled);
+        }
+
+        let Some(file_reader) = files.get(candidate) else {
+            continue;
+        };
+        let Ok(header) = read_squashfs_file(filesystem, file_reader, 64) else {
+            continue;
+        };
+        let Some(info) = parse_elf_header(&header) else {
+            continue;
+        };
+
+        let is_executable = if info.elf_type == 2 {
+            true
+        } else if info.elf_type == 3 {
+            let phdr_total =
+                usize::from(info.e_phentsize).saturating_mul(usize::from(info.e_phnum));
+            let Some(phdr_start) = usize::try_from(info.e_phoff).ok() else {
+                continue;
+            };
+            let Some(phdr_end) = phdr_start.checked_add(phdr_total) else {
+                continue;
+            };
+            if info.e_phoff == 0 || phdr_total == 0 || phdr_end > MAX_ELF_PHDR_READ_BYTES {
+                false
+            } else if let Ok(bytes) = read_squashfs_file(filesystem, file_reader, phdr_end)
+                && let Some(phdr_slice) = bytes.get(phdr_start..phdr_end)
+            {
+                matches!(
+                    classify_from_program_headers(&info, phdr_slice).classification,
+                    ElfClassification::StaticExecutable | ElfClassification::PieExecutable
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if is_executable {
+            sibling_elf = Some(candidate.to_string_lossy().replace('\\', "/"));
+            break;
+        }
+    }
+
+    Ok((Some(sandbox_rel), sibling_elf))
 }
 
 /// Unpacks a Type 2 `AppImage` `SquashFS` payload into `dest_payload_dir`.
@@ -158,6 +267,23 @@ pub fn unpack_type2_appimage(
     dest_payload_dir: &Path,
     cancel: &CancelToken,
     on_progress: &dyn Fn(&str, Option<f64>),
+) -> Result<(), LooseleafError> {
+    let mut budget = ExtractionBudget::default();
+    unpack_type2_appimage_with_budget(
+        appimage_path,
+        dest_payload_dir,
+        cancel,
+        on_progress,
+        &mut budget,
+    )
+}
+
+pub(crate) fn unpack_type2_appimage_with_budget(
+    appimage_path: &Path,
+    dest_payload_dir: &Path,
+    cancel: &CancelToken,
+    on_progress: &dyn Fn(&str, Option<f64>),
+    budget: &mut ExtractionBudget,
 ) -> Result<(), LooseleafError> {
     let DetectedAppImageKind::Type2 {
         squashfs_offset_bytes,
@@ -197,6 +323,7 @@ pub fn unpack_type2_appimage(
         if stripped.as_os_str().is_empty() {
             continue;
         }
+        budget.record_entry()?;
         let relpath = sanitize_archive_relpath(stripped)?;
 
         match &node.inner {
@@ -206,7 +333,7 @@ pub fn unpack_type2_appimage(
                 fs::create_dir_all(&target_path)?;
                 deferred_dir_modes.push((
                     target_path,
-                    u32::from(node.header.permissions & 0o777) | 0o700,
+                    u32::from(node.header.permissions & 0o755) | 0o700,
                 ));
             }
             InnerNode::File(file_reader) => {
@@ -218,8 +345,8 @@ pub fn unpack_type2_appimage(
                         LooseleafError::Message(format!("SquashFS read error: {err}"))
                     })?;
                 let mut dst = File::create(&target_path)?;
-                copy_with_cancel(&mut src, &mut dst, cancel)?;
-                let mode = u32::from(node.header.permissions & 0o777) | 0o600;
+                copy_with_cancel_and_budget(&mut src, &mut dst, cancel, budget)?;
+                let mode = u32::from(node.header.permissions & 0o755) | 0o600;
                 fs::set_permissions(&target_path, fs::Permissions::from_mode(mode))?;
             }
             InnerNode::Symlink(link_node) => {
@@ -240,16 +367,29 @@ pub fn unpack_type2_appimage(
         let _ = fs::set_permissions(dir_path, fs::Permissions::from_mode(mode));
     }
 
+    verify_all_symlinks_contained(dest_payload_dir)?;
+
+    let canon_payload = fs::canonicalize(dest_payload_dir)?;
     let app_run = dest_payload_dir.join("AppRun");
-    let app_run_meta = fs::metadata(&app_run).map_err(|_| {
+    let app_run_canon = fs::canonicalize(&app_run).map_err(|_| {
         LooseleafError::Message(
             "Unpacked AppImage does not contain a valid AppRun entrypoint".to_owned(),
         )
     })?;
-    fs::set_permissions(
-        &app_run,
-        fs::Permissions::from_mode(app_run_meta.permissions().mode() | 0o755),
-    )?;
+    if !app_run_canon.starts_with(&canon_payload) {
+        return Err(PathSafetyError::SymlinkEscapesRoot.into());
+    }
+    let app_run_meta = fs::metadata(&app_run_canon).map_err(|_| {
+        LooseleafError::Message(
+            "Unpacked AppImage does not contain a valid AppRun entrypoint".to_owned(),
+        )
+    })?;
+    if !app_run_meta.is_file() {
+        return Err(LooseleafError::Message(
+            "Unpacked AppImage AppRun entrypoint is not a regular file".to_owned(),
+        ));
+    }
+    fs::set_permissions(&app_run_canon, fs::Permissions::from_mode(0o755))?;
 
     Ok(())
 }
@@ -364,16 +504,24 @@ fn cache_appimage_icons(
     cancel: &CancelToken,
 ) -> Result<Vec<RawIconCandidate>, LooseleafError> {
     let mut icons = Vec::new();
+    let mut budget = IconCacheBudget::default();
 
     for candidate in candidates {
         if cancel.is_cancelled() {
             return Err(LooseleafError::Cancelled);
         }
+        if budget.is_exhausted() {
+            break;
+        }
 
         let Some(file_reader) = files.get(&candidate.relpath) else {
             continue;
         };
-        if file_reader.file_len() == 0 || file_reader.file_len() > MAX_ICON_FILE_BYTES {
+        let file_len_u64 = u64::try_from(file_reader.file_len()).unwrap_or(u64::MAX);
+        if file_reader.file_len() == 0
+            || file_reader.file_len() > MAX_ICON_FILE_BYTES
+            || !budget.can_fit(file_len_u64)
+        {
             continue;
         }
 
@@ -394,6 +542,7 @@ fn cache_appimage_icons(
             &bytes,
             candidate.is_dir_icon,
             false,
+            &mut budget,
         )? {
             icons.push(cached);
         }
@@ -484,4 +633,75 @@ fn read_squashfs_file(
         .take(max_bytes as u64)
         .read_to_end(&mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use backhand::{FilesystemWriter, NodeHeader};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn rejects_appimage_unpack_exceeding_byte_or_entry_budget() {
+        let temp = TempDir::new().expect("Create temp");
+        let ai_path = temp.path().join("Bomby.AppImage");
+
+        let mut elf_stub = vec![0_u8; 64];
+        elf_stub[..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf_stub[4] = 2;
+        elf_stub[5] = 1;
+        elf_stub[6] = 1;
+        elf_stub[8..11].copy_from_slice(b"AI\x02");
+        elf_stub[16..18].copy_from_slice(&2_u16.to_le_bytes());
+        elf_stub[18..20].copy_from_slice(&0x3E_u16.to_le_bytes());
+        elf_stub[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        elf_stub[52..54].copy_from_slice(&64_u16.to_le_bytes());
+
+        let mut writer = FilesystemWriter::default();
+        writer
+            .push_file(
+                Cursor::new(vec![b'X'; 2048]),
+                "AppRun",
+                NodeHeader::new(0o755, 0, 0, 0),
+            )
+            .expect("Push AppRun");
+        for idx in 0..6 {
+            writer
+                .push_file(
+                    Cursor::new(b"hi".to_vec()),
+                    format!("f{idx}"),
+                    NodeHeader::new(0o644, 0, 0, 0),
+                )
+                .expect("Push file");
+        }
+        let mut sqfs = Cursor::new(Vec::new());
+        writer.write(&mut sqfs).expect("Write SquashFS");
+
+        let mut file = File::create(&ai_path).expect("Create AppImage");
+        file.write_all(&elf_stub).expect("Write stub");
+        file.write_all(sqfs.get_ref()).expect("Write SquashFS");
+
+        let mut byte_budget = ExtractionBudget::with_limits(512, 100);
+        unpack_type2_appimage_with_budget(
+            &ai_path,
+            &temp.path().join("out-bytes"),
+            &CancelToken::new(),
+            &|_, _| {},
+            &mut byte_budget,
+        )
+        .expect_err("Byte limit must reject unpack");
+
+        let mut entry_budget = ExtractionBudget::with_limits(1024 * 1024, 3);
+        unpack_type2_appimage_with_budget(
+            &ai_path,
+            &temp.path().join("out-entries"),
+            &CancelToken::new(),
+            &|_, _| {},
+            &mut entry_budget,
+        )
+        .expect_err("Entry limit must reject unpack");
+    }
 }

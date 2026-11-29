@@ -41,12 +41,14 @@
         <child type="top">
           <object class="AdwBanner" id="smart_match_banner">
             <property name="revealed">false</property>
+            <property name="use-markup">false</property>
           </object>
         </child>
 
         <child type="top">
           <object class="AdwBanner" id="validation_banner">
             <property name="revealed">false</property>
+            <property name="use-markup">false</property>
           </object>
         </child>
 
@@ -110,7 +112,7 @@
                         <property name="margin-start">16</property>
                         <property name="margin-end">16</property>
                         <property name="child">
-                          <object class="GtkBox">
+                          <object class="GtkBox" id="configure_box">
                             <property name="orientation">vertical</property>
                             <property name="spacing">18</property>
 
@@ -214,7 +216,7 @@
                             </child>
 
                             <child>
-                              <object class="AdwPreferencesGroup">
+                              <object class="AdwPreferencesGroup" id="core_group">
                                 <child>
                                   <object class="AdwEntryRow" id="name_row">
                                     <property name="title">Name</property>
@@ -291,7 +293,7 @@
                             </child>
 
                             <child>
-                              <object class="AdwPreferencesGroup">
+                              <object class="AdwPreferencesGroup" id="advanced_group">
                                 <child>
                                   <object class="AdwExpanderRow" id="advanced_expander_row">
                                     <property name="title">Advanced</property>
@@ -353,6 +355,35 @@
                                     </child>
 
                                     <child>
+                                      <object class="AdwEntryRow" id="mime_types_row">
+                                        <property name="title">File &amp; URL Handlers</property>
+                                      </object>
+                                    </child>
+
+                                    <child>
+                                      <object class="GtkListBoxRow" id="mime_types_notice_row">
+                                        <property name="activatable">false</property>
+                                        <property name="selectable">false</property>
+                                        <property name="visible">false</property>
+                                        <property name="child">
+                                          <object class="GtkLabel" id="mime_types_notice_label">
+                                            <property name="use-markup">false</property>
+                                            <property name="xalign">0</property>
+                                            <property name="wrap">true</property>
+                                            <property name="margin-start">12</property>
+                                            <property name="margin-end">12</property>
+                                            <property name="margin-top">6</property>
+                                            <property name="margin-bottom">6</property>
+                                            <style>
+                                              <class name="dim-label"/>
+                                              <class name="caption"/>
+                                            </style>
+                                          </object>
+                                        </property>
+                                      </object>
+                                    </child>
+
+                                    <child>
                                       <object class="AdwEntryRow" id="wm_class_row">
                                         <property name="title">StartupWMClass</property>
                                       </object>
@@ -361,6 +392,115 @@
                                     <child>
                                       <object class="AdwSwitchRow" id="terminal_row">
                                         <property name="title">Run in Terminal</property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+
+                            <child>
+                              <object class="AdwPreferencesGroup" id="apparmor_group">
+                                <property name="visible">false</property>
+                                <property name="title">AppArmor Sandbox Profile</property>
+                                <child>
+                                  <object class="AdwSwitchRow" id="apparmor_switch_row">
+                                    <property name="title">Create AppArmor Profile</property>
+                                    <property name="use-markup">false</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwExpanderRow" id="apparmor_preview_expander">
+                                    <property name="title">Preview Profile File</property>
+                                    <property name="use-markup">false</property>
+
+                                    <child>
+                                      <object class="GtkListBoxRow">
+                                        <property name="activatable">false</property>
+                                        <property name="selectable">false</property>
+                                        <property name="child">
+                                          <object class="GtkBox">
+                                            <property name="orientation">vertical</property>
+                                            <property name="spacing">8</property>
+                                            <property name="margin-start">12</property>
+                                            <property name="margin-end">12</property>
+                                            <property name="margin-top">10</property>
+                                            <property name="margin-bottom">10</property>
+                                            <child>
+                                              <object class="GtkBox">
+                                                <property name="orientation">horizontal</property>
+                                                <property name="spacing">8</property>
+                                                <child>
+                                                  <object class="GtkLabel">
+                                                    <property name="label">Exact File Contents</property>
+                                                    <property name="xalign">0</property>
+                                                    <property name="hexpand">true</property>
+                                                    <style>
+                                                      <class name="dim-label"/>
+                                                      <class name="caption"/>
+                                                    </style>
+                                                  </object>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkButton" id="apparmor_expand_button">
+                                                    <property name="icon-name">view-fullscreen-symbolic</property>
+                                                    <property name="tooltip-text">Open Full Preview</property>
+                                                    <property name="valign">center</property>
+                                                    <style>
+                                                      <class name="flat"/>
+                                                    </style>
+                                                  </object>
+                                                </child>
+                                                <child>
+                                                  <object class="GtkButton" id="apparmor_copy_button">
+                                                    <property name="icon-name">edit-copy-symbolic</property>
+                                                    <property name="tooltip-text">Copy Profile Contents</property>
+                                                    <property name="valign">center</property>
+                                                    <style>
+                                                      <class name="flat"/>
+                                                    </style>
+                                                  </object>
+                                                </child>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkScrolledWindow">
+                                                <property name="hscrollbar-policy">automatic</property>
+                                                <property name="vscrollbar-policy">never</property>
+                                                <property name="propagate-natural-height">true</property>
+                                                <property name="propagate-natural-width">false</property>
+                                                <style>
+                                                  <class name="apparmor-code-scroll"/>
+                                                </style>
+                                                <property name="child">
+                                                  <object class="GtkLabel" id="apparmor_preview_label">
+                                                    <property name="selectable">true</property>
+                                                    <property name="wrap">false</property>
+                                                    <property name="wrap-mode">word-char</property>
+                                                    <property name="xalign">0</property>
+                                                    <property name="yalign">0</property>
+                                                    <property name="hexpand">true</property>
+                                                    <style>
+                                                      <class name="monospace"/>
+                                                      <class name="apparmor-code-text"/>
+                                                    </style>
+                                                  </object>
+                                                </property>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkLabel" id="apparmor_security_note_label">
+                                                <property name="wrap">true</property>
+                                                <property name="xalign">0</property>
+                                                <property name="label">Grants only this exact executable path permission to create unprivileged user namespaces. Because Looseleaf installs apps in your home folder, other programs running as your user could modify that file.</property>
+                                                <style>
+                                                  <class name="dim-label"/>
+                                                  <class name="caption"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                          </object>
+                                        </property>
                                       </object>
                                     </child>
                                   </object>

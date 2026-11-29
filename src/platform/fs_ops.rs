@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 use crate::LooseleafError;
 use crate::core::safety::validate_symlink_target;
-use crate::extract::{CancelToken, copy_with_cancel};
+use crate::extract::{CancelToken, copy_with_cancel, verify_all_symlinks_contained};
 
 /// Atomically writes `contents` to `final_path` via a sibling `NamedTempFile`.
 ///
@@ -23,7 +23,7 @@ pub fn write_file_atomic(
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.as_file_mut().write_all(contents.as_ref())?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
     tmp.persist(final_path)
         .map_err(|err| LooseleafError::Io(err.error))?;
     Ok(())
@@ -82,7 +82,7 @@ pub fn copy_recursive(src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()
         copy_single_file(
             src,
             dst,
-            (meta.permissions().mode() & 0o777) | 0o600,
+            (meta.permissions().mode() & 0o755) | 0o600,
             cancel,
         )?;
         return Ok(());
@@ -100,7 +100,7 @@ pub fn copy_recursive(src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()
     fs::create_dir_all(dst)?;
     let mut deferred_dir_modes = vec![(
         dst.to_path_buf(),
-        (meta.permissions().mode() & 0o777) | 0o700,
+        (meta.permissions().mode() & 0o755) | 0o700,
     )];
 
     for entry_res in WalkDir::new(src).min_depth(1).follow_links(false) {
@@ -132,12 +132,12 @@ pub fn copy_recursive(src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()
             symlink(target, &entry_dst)?;
         } else if entry_meta.is_dir() {
             fs::create_dir_all(&entry_dst)?;
-            deferred_dir_modes.push((entry_dst, (entry_meta.permissions().mode() & 0o777) | 0o700));
+            deferred_dir_modes.push((entry_dst, (entry_meta.permissions().mode() & 0o755) | 0o700));
         } else if entry_meta.is_file() {
             copy_single_file(
                 entry_src,
                 &entry_dst,
-                (entry_meta.permissions().mode() & 0o777) | 0o600,
+                (entry_meta.permissions().mode() & 0o755) | 0o600,
                 cancel,
             )?;
         }
@@ -146,6 +146,8 @@ pub fn copy_recursive(src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()
     for (dir_path, mode) in deferred_dir_modes.into_iter().rev() {
         fs::set_permissions(dir_path, fs::Permissions::from_mode(mode))?;
     }
+
+    verify_all_symlinks_contained(dst)?;
 
     Ok(())
 }
@@ -162,15 +164,50 @@ pub fn compute_dir_size_bytes(path: &Path) -> u64 {
         .fold(0_u64, |acc, meta| acc.saturating_add(meta.len()))
 }
 
-/// Ensures executable permission bits (`0o755` masked onto current mode) on `path`.
+/// Ensures safe executable permission bits (`0o755`) on `path`, stripping special and write bits.
 ///
 /// # Errors
 ///
 /// Returns [`LooseleafError`] if reading or updating file permissions fails.
 pub fn ensure_executable_mode(path: &Path) -> Result<(), LooseleafError> {
-    let meta = fs::metadata(path)?;
-    let mode = meta.permissions().mode() | 0o755;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    let _meta = fs::metadata(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// Strips world/group-writable (`0o022`) and special (`0o7000`) permission bits across `root`.
+///
+/// # Errors
+///
+/// Returns [`LooseleafError::Io`] if traversing or updating permissions fails.
+pub fn sanitize_tree_permissions(root: &Path) -> Result<(), LooseleafError> {
+    let mut deferred_dirs = Vec::new();
+
+    for entry_res in WalkDir::new(root).follow_links(false) {
+        let entry = entry_res.map_err(io::Error::from)?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+
+        let current_mode = meta.permissions().mode();
+        if meta.is_dir() {
+            let clean_mode = (current_mode & 0o755) | 0o700;
+            if (current_mode & 0o7777) != clean_mode {
+                deferred_dirs.push((entry.path().to_path_buf(), clean_mode));
+            }
+        } else if meta.is_file() {
+            let clean_mode = (current_mode & 0o755) | 0o600;
+            if (current_mode & 0o7777) != clean_mode {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(clean_mode))?;
+            }
+        }
+    }
+
+    for (dir_path, clean_mode) in deferred_dirs.into_iter().rev() {
+        fs::set_permissions(dir_path, fs::Permissions::from_mode(clean_mode))?;
+    }
+
     Ok(())
 }
 

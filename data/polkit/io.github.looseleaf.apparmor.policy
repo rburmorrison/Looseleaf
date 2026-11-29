@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Looseleaf</vendor>
+  <vendor_url>https://github.com/looseleaf</vendor_url>
+  <action id="io.github.looseleaf.apparmor.manage">
+    <description>Manage Looseleaf AppArmor Profiles</description>
+    <message>Authentication is required to create, update, or remove a per-application AppArmor profile.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/looseleaf-apparmor-helper</annotate>
+  </action>
+</policyconfig>

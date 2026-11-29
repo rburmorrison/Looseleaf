@@ -123,6 +123,7 @@ mod tests {
                 mime_types: Vec::new(),
                 cli_symlink_name: None,
             },
+            apparmor: None,
         }
     }
 

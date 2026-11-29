@@ -1,7 +1,97 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use crate::core::safety::is_valid_env_key;
 use crate::core::types::{AppId, EmbeddedDesktopMetadata};
+
+const MAX_MIME_TOKEN_LEN: usize = 127;
+const RESTRICTED_AUTO_MIME_TYPES: &[&str] = &[
+    "x-scheme-handler/http",
+    "x-scheme-handler/https",
+    "x-scheme-handler/file",
+    "x-scheme-handler/mailto",
+    "x-scheme-handler/ssh",
+    "x-scheme-handler/sftp",
+    "x-scheme-handler/ftp",
+    "x-scheme-handler/ftps",
+    "x-scheme-handler/tel",
+    "x-scheme-handler/sms",
+    "x-scheme-handler/javascript",
+    "x-scheme-handler/data",
+    "x-scheme-handler/about",
+    "x-scheme-handler/chrome",
+    "x-scheme-handler/apt",
+    "x-scheme-handler/snap",
+    "x-scheme-handler/flatpak",
+    "inode/directory",
+    "application/x-executable",
+    "application/x-shellscript",
+    "application/x-desktop",
+];
+
+/// Split result from sanitizing and filtering embedded `MimeType=` entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilteredMimeTypes {
+    /// Valid, safe MIME types and custom URI schemes accepted by default.
+    pub accepted: Vec<String>,
+    /// Valid high-risk generic system handlers blocked from automatic registration.
+    pub blocked: Vec<String>,
+}
+
+/// Validates a `type/subtype` `FreeDesktop` MIME token or scheme handler.
+#[must_use]
+pub fn is_valid_mime_type(mime: &str) -> bool {
+    let Some((media_type, subtype)) = mime.split_once('/') else {
+        return false;
+    };
+    if subtype.contains('/') {
+        return false;
+    }
+
+    is_valid_mime_token(media_type) && is_valid_mime_token(subtype)
+}
+
+/// Reports whether `mime` is a high-risk generic handler blocked from automatic harvesting.
+#[must_use]
+pub fn is_restricted_auto_mime_type(mime: &str) -> bool {
+    RESTRICTED_AUTO_MIME_TYPES
+        .iter()
+        .any(|restricted| mime.eq_ignore_ascii_case(restricted))
+}
+
+/// Filters harvested `MimeType=` entries into safe defaults and blocked generic system handlers.
+#[must_use]
+pub fn filter_discovered_mime_types(raw: &[String]) -> FilteredMimeTypes {
+    let mut seen = HashSet::new();
+    let mut out = FilteredMimeTypes::default();
+
+    for candidate in raw {
+        let trimmed = strip_control_chars(candidate.trim());
+        if !is_valid_mime_type(&trimmed) {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            continue;
+        }
+
+        if is_restricted_auto_mime_type(&trimmed) {
+            out.blocked.push(trimmed);
+        } else {
+            out.accepted.push(trimmed);
+        }
+    }
+
+    out
+}
+
+fn is_valid_mime_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_MIME_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'+' | b'_'))
+}
 
 /// Complete metadata used to render a `FreeDesktop` `.desktop` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +209,8 @@ pub fn parse_desktop_entry(
 /// `string`-level backslash escaping (`\\`, `\"`, `` \\` ``, `\$`).
 #[must_use]
 pub fn escape_exec_arg(arg: &str) -> String {
-    let percent_escaped = arg.replace('%', "%%");
+    let cleaned = strip_control_chars(arg);
+    let percent_escaped = cleaned.replace('%', "%%");
     let needs_quotes = percent_escaped.is_empty()
         || percent_escaped.chars().any(|ch| {
             ch.is_whitespace()
@@ -167,16 +258,29 @@ pub fn escape_exec_arg(arg: &str) -> String {
 #[must_use]
 pub fn render_desktop_entry(spec: &DesktopEntrySpec) -> String {
     let mut exec_parts = Vec::new();
-    if !spec.env.is_empty() {
+    let valid_env: Vec<(String, String)> = spec
+        .env
+        .iter()
+        .filter_map(|(key, value)| {
+            let clean_key = strip_control_chars(key.trim());
+            is_valid_env_key(&clean_key).then(|| (clean_key, strip_control_chars(value)))
+        })
+        .collect();
+
+    let clean_exec = strip_control_chars(&spec.executable_abs_path);
+    if !valid_env.is_empty() {
         exec_parts.push("env".to_owned());
-        for (key, value) in &spec.env {
-            let clean_key = strip_control_chars(key);
-            let clean_val = strip_control_chars(value);
+        for (clean_key, clean_val) in &valid_env {
             exec_parts.push(escape_exec_arg(&format!("{clean_key}={clean_val}")));
+        }
+        if clean_exec.contains('=') || clean_exec.starts_with('-') {
+            exec_parts.push("/bin/sh".to_owned());
+            exec_parts.push("-c".to_owned());
+            exec_parts.push(escape_exec_arg("exec \"$@\""));
+            exec_parts.push("_".to_owned());
         }
     }
 
-    let clean_exec = strip_control_chars(&spec.executable_abs_path);
     exec_parts.push(escape_exec_arg(&clean_exec));
     for arg in &spec.arguments {
         exec_parts.push(escape_exec_arg(&strip_control_chars(arg)));
@@ -213,7 +317,13 @@ pub fn render_desktop_entry(spec: &DesktopEntrySpec) -> String {
         }
     }
 
-    push_semicolon_field(&mut lines, "MimeType", &spec.mime_types);
+    let valid_mime_types: Vec<String> = spec
+        .mime_types
+        .iter()
+        .map(|item| strip_control_chars(item.trim()))
+        .filter(|item| is_valid_mime_type(item))
+        .collect();
+    push_semicolon_field(&mut lines, "MimeType", &valid_mime_types);
     lines.push(format!("X-Looseleaf-Id={}", spec.app_id));
     lines.push(String::new());
     lines.join("\n")
@@ -222,7 +332,7 @@ pub fn render_desktop_entry(spec: &DesktopEntrySpec) -> String {
 fn push_semicolon_field(lines: &mut Vec<String>, key: &str, items: &[String]) {
     let joined: Vec<String> = items
         .iter()
-        .map(|item| escape_desktop_string(item.trim()))
+        .map(|item| escape_desktop_string(item.trim()).replace(';', r"\;"))
         .filter(|item| !item.is_empty())
         .collect();
     if !joined.is_empty() {
@@ -241,7 +351,7 @@ fn split_semicolon_list(raw: &str) -> Vec<String> {
 fn strip_control_chars(input: &str) -> String {
     input
         .chars()
-        .filter(|&ch| ch != '\n' && ch != '\r' && ch != '\0')
+        .filter(|&ch| !ch.is_control() && !matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}'))
         .collect()
 }
 
@@ -292,10 +402,7 @@ fn is_env_assignment(token: &str) -> bool {
     let Some((key, _)) = token.split_once('=') else {
         return false;
     };
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    is_valid_env_key(key)
 }
 
 fn split_exec_tokens(input: &str) -> Vec<String> {
@@ -397,5 +504,64 @@ Terminal=false
         assert!(rendered.contains("Categories=Development;IDE;\n"));
         assert!(rendered.contains("StartupWMClass=my-app\n"));
         assert!(rendered.contains("X-Looseleaf-Id=my-app\n"));
+    }
+
+    #[test]
+    fn sanitizes_control_chars_semicolons_and_equals_exec_with_env() {
+        let mut env = BTreeMap::new();
+        env.insert("FOO".to_owned(), "bar".to_owned());
+        env.insert("-S".to_owned(), "evil".to_owned());
+
+        let spec = DesktopEntrySpec {
+            app_id: AppId::parse("equals-app").expect("Valid app id"),
+            name: "App\x1b[31mName\u{2028}".to_owned(),
+            comment: "Desc\twith\u{2029}sep".to_owned(),
+            executable_abs_path: "/home/user/apps/equals-app/payload/app=v2".to_owned(),
+            working_dir_abs_path: "/home/user/apps/equals-app/payload".to_owned(),
+            arguments: vec!["--flag=ok\x1b".to_owned()],
+            env,
+            icon_value: "app".to_owned(),
+            terminal: false,
+            categories: vec!["Utility;Extra".to_owned()],
+            startup_wm_class: None,
+            mime_types: Vec::new(),
+        };
+
+        let rendered = render_desktop_entry(&spec);
+        assert!(rendered.contains("Name=App[31mName\n"));
+        assert!(rendered.contains("Comment=Descwithsep\n"));
+        assert!(rendered.contains(r"Categories=Utility\;Extra;"));
+        assert!(!rendered.contains("-S="));
+        assert!(
+            rendered.contains("Exec=env FOO=bar /bin/sh -c "),
+            "Exec line with '=' path must avoid env operand ambiguity: {rendered}"
+        );
+        assert!(!escape_exec_arg("a\x1bb\t\u{2028}").contains(['\x1b', '\t', '\u{2028}']));
+    }
+
+    #[test]
+    fn validates_and_filters_discovered_mime_types() {
+        assert!(is_valid_mime_type("text/markdown"));
+        assert!(is_valid_mime_type("x-scheme-handler/obsidian"));
+        assert!(!is_valid_mime_type("text"));
+        assert!(!is_valid_mime_type("a/b/c"));
+        assert!(!is_valid_mime_type("text/plain;evil"));
+
+        let filtered = filter_discovered_mime_types(&[
+            "x-scheme-handler/https".to_owned(),
+            "INODE/DIRECTORY".to_owned(),
+            "x-scheme-handler/obsidian".to_owned(),
+            "text/markdown".to_owned(),
+            "TEXT/MARKDOWN".to_owned(),
+            "bad mime".to_owned(),
+        ]);
+        assert_eq!(
+            filtered.accepted,
+            vec!["x-scheme-handler/obsidian", "text/markdown"]
+        );
+        assert_eq!(
+            filtered.blocked,
+            vec!["x-scheme-handler/https", "INODE/DIRECTORY"]
+        );
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::core::safety::is_valid_env_key;
 use crate::core::types::AppId;
 
 /// Ownership marker comment written on line 2 of Looseleaf-managed CLI wrapper scripts.
@@ -28,15 +29,15 @@ pub fn render_cli_wrapper(
     env_vars: &BTreeMap<String, String>,
 ) -> String {
     let mut parts = Vec::new();
-    parts.push("exec".to_owned());
-
-    if !env_vars.is_empty() {
-        parts.push("env".to_owned());
-        for (key, value) in env_vars {
-            parts.push(shell_single_quote(&format!("{key}={value}")));
+    for (key, value) in env_vars {
+        let clean_key = key.trim();
+        if !is_valid_env_key(clean_key) {
+            continue;
         }
+        parts.push(format!("{clean_key}={}", shell_single_quote(value)));
     }
 
+    parts.push("exec".to_owned());
     parts.push(shell_single_quote(&executable_abs.to_string_lossy()));
     for arg in launch_args {
         parts.push(shell_single_quote(arg));
@@ -100,5 +101,42 @@ mod tests {
         assert!(is_valid_cli_command("antigravity"));
         assert!(!is_valid_cli_command("../escape"));
         assert!(!is_valid_cli_command(".."));
+    }
+
+    #[test]
+    fn executes_paths_with_equals_safely_and_filters_invalid_env_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().expect("Create temp");
+        let target_path = temp.path().join("app=v2");
+        std::fs::write(&target_path, "#!/bin/sh\nprintf '%s|%s' \"$FOO\" \"$1\"\n")
+            .expect("Write target script");
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod target");
+
+        let app_id = AppId::parse("equals-app").expect("Valid app id");
+        let mut env = BTreeMap::new();
+        env.insert("FOO".to_owned(), "bar=baz".to_owned());
+        env.insert("-S".to_owned(), "evil".to_owned());
+        env.insert("BAD=KEY".to_owned(), "evil".to_owned());
+
+        let script = render_cli_wrapper(&app_id, &target_path, &[], &env);
+        assert!(!script.contains("-S="));
+        assert!(!script.contains("BAD=KEY"));
+
+        let wrapper_path = temp.path().join("wrapper.sh");
+        std::fs::write(&wrapper_path, &script).expect("Write wrapper");
+        std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wrapper");
+
+        let output = Command::new("/bin/sh")
+            .arg(&wrapper_path)
+            .arg("sh")
+            .output()
+            .expect("Run wrapper");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "bar=baz|sh");
     }
 }

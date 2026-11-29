@@ -1,7 +1,7 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use tempfile::{Builder, NamedTempFile};
 
@@ -20,38 +20,18 @@ pub fn inspect_cli_target(paths: &LooseleafPaths, command_name: &str) -> CliTarg
     }
 
     let target_path = paths.cli_bin_dir.join(command_name);
-    let Ok(meta) = fs::symlink_metadata(&target_path) else {
-        return CliTargetState::Available;
+    let meta = match fs::symlink_metadata(&target_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return CliTargetState::Available,
+        Err(_) => {
+            return CliTargetState::OccupiedByForeign {
+                description: "unreadable entry".to_owned(),
+            };
+        }
     };
 
     if meta.file_type().is_symlink() {
-        let Ok(link_dest) = fs::read_link(&target_path) else {
-            return CliTargetState::OccupiedByForeign {
-                description: "unreadable symlink".to_owned(),
-            };
-        };
-
-        let resolved_dest = if link_dest.is_absolute() {
-            link_dest
-        } else {
-            paths.cli_bin_dir.join(link_dest)
-        };
-
-        if let Some(owner_id) = extract_owner_from_apps_path(&paths.apps_dir, &resolved_dest) {
-            return CliTargetState::OwnedByApp { app_id: owner_id };
-        }
-
-        if let (Ok(canon_apps), Ok(canon_dest)) = (
-            fs::canonicalize(&paths.apps_dir),
-            fs::canonicalize(&resolved_dest),
-        ) && let Some(owner_id) = extract_owner_from_apps_path(&canon_apps, &canon_dest)
-        {
-            return CliTargetState::OwnedByApp { app_id: owner_id };
-        }
-
-        return CliTargetState::OccupiedByForeign {
-            description: "symlink to another location".to_owned(),
-        };
+        return inspect_cli_symlink(paths, &target_path);
     }
 
     if meta.is_file() {
@@ -72,6 +52,44 @@ pub fn inspect_cli_target(paths: &LooseleafPaths, command_name: &str) -> CliTarg
 
     CliTargetState::OccupiedByForeign {
         description: "existing entry".to_owned(),
+    }
+}
+
+fn inspect_cli_symlink(paths: &LooseleafPaths, target_path: &Path) -> CliTargetState {
+    let Ok(link_dest) = fs::read_link(target_path) else {
+        return CliTargetState::OccupiedByForeign {
+            description: "unreadable symlink".to_owned(),
+        };
+    };
+
+    let resolved_dest = if link_dest.is_absolute() {
+        link_dest
+    } else {
+        paths.cli_bin_dir.join(link_dest)
+    };
+
+    match fs::canonicalize(&resolved_dest) {
+        Ok(canon_dest) => {
+            if let Ok(canon_apps) = fs::canonicalize(&paths.apps_dir)
+                && let Some(owner_id) = extract_owner_from_apps_path(&canon_apps, &canon_dest)
+            {
+                return CliTargetState::OwnedByApp { app_id: owner_id };
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let (Some(norm_apps), Some(norm_dest)) = (
+                resolve_with_existing_prefix(&paths.apps_dir),
+                resolve_with_existing_prefix(&resolved_dest),
+            ) && let Some(owner_id) = extract_owner_from_apps_path(&norm_apps, &norm_dest)
+            {
+                return CliTargetState::OwnedByApp { app_id: owner_id };
+            }
+        }
+        Err(_) => {}
+    }
+
+    CliTargetState::OccupiedByForeign {
+        description: "symlink to another location".to_owned(),
     }
 }
 
@@ -134,7 +152,7 @@ pub fn install_cli_exposure(
         let script = render_cli_wrapper(app_id, executable_abs, &launch.arguments, &launch.env);
         let mut tmp = NamedTempFile::new_in(&paths.cli_bin_dir)?;
         tmp.as_file_mut().write_all(script.as_bytes())?;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
         tmp.persist(&final_path)
             .map_err(|err| LooseleafError::Io(err.error))?;
     }
@@ -174,12 +192,111 @@ fn extract_owner_from_apps_path(apps_dir: &Path, candidate: &Path) -> Option<Str
     let Some(Component::Normal(first)) = components.next() else {
         return None;
     };
+    if components.any(|part| !matches!(part, Component::Normal(_) | Component::CurDir)) {
+        return None;
+    }
+
     let owner = first.to_string_lossy().into_owned();
-    (!owner.is_empty()).then_some(owner)
+    AppId::parse(&owner).ok()?;
+    Some(owner)
+}
+
+fn resolve_with_existing_prefix(raw_path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in raw_path.components() {
+        match component {
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+
+    let mut suffix = Vec::new();
+    let mut cursor = normalized.as_path();
+    loop {
+        if let Ok(mut resolved) = fs::canonicalize(cursor) {
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Some(normalized);
+        };
+        suffix.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
 }
 
 fn cli_conflict_error(command: &str, description: &str) -> LooseleafError {
     LooseleafError::Message(format!(
         "cannot expose “{command}” in ~/.local/bin because a {description} already exists there"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn rejects_traversal_cli_symlinks_escaping_apps_dir() {
+        let temp = TempDir::new().expect("Create temp");
+        let root = temp.path();
+        let paths = LooseleafPaths {
+            apps_dir: root.join("data/apps"),
+            staging_dir: root.join("data/staging"),
+            icons_dir: root.join("data/icons"),
+            applications_dir: root.join("share/applications"),
+            cli_bin_dir: root.join("bin"),
+        };
+        fs::create_dir_all(paths.apps_dir.join("demo/payload")).expect("Create apps dir");
+        fs::create_dir_all(&paths.cli_bin_dir).expect("Create bin dir");
+        fs::create_dir_all(root.join("outside")).expect("Create outside dir");
+        let outside_bin = root.join("outside/sh");
+        fs::write(&outside_bin, b"#!/bin/sh\n").expect("Write outside bin");
+
+        // 1. Live symlink using lexical `apps/demo/..` traversal to an existing outside file.
+        let live_escape = paths.apps_dir.join("demo/../../../outside/sh");
+        symlink(&live_escape, paths.cli_bin_dir.join("evil-live")).expect("Create live escape");
+        assert!(matches!(
+            inspect_cli_target(&paths, "evil-live"),
+            CliTargetState::OccupiedByForeign { .. }
+        ));
+
+        // 2. Dangling symlink using lexical `apps/demo/..` traversal to a missing outside path.
+        let dangling_escape = paths.apps_dir.join("demo/../../../outside/missing");
+        symlink(&dangling_escape, paths.cli_bin_dir.join("evil-dangling"))
+            .expect("Create dangling escape");
+        assert!(matches!(
+            inspect_cli_target(&paths, "evil-dangling"),
+            CliTargetState::OccupiedByForeign { .. }
+        ));
+
+        // 3. Valid live and dangling owned symlinks still resolve to OwnedByApp.
+        let valid_bin = paths.apps_dir.join("demo/payload/demo");
+        fs::write(&valid_bin, b"elf").expect("Write valid bin");
+        symlink(&valid_bin, paths.cli_bin_dir.join("demo-live")).expect("Create valid live");
+        assert_eq!(
+            inspect_cli_target(&paths, "demo-live"),
+            CliTargetState::OwnedByApp {
+                app_id: "demo".to_owned(),
+            }
+        );
+
+        let valid_dangling = paths.apps_dir.join("demo/payload/missing");
+        symlink(&valid_dangling, paths.cli_bin_dir.join("demo-dangling"))
+            .expect("Create valid dangling");
+        assert_eq!(
+            inspect_cli_target(&paths, "demo-dangling"),
+            CliTargetState::OwnedByApp {
+                app_id: "demo".to_owned(),
+            }
+        );
+    }
 }

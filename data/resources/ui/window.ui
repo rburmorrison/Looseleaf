@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <interface>
   <requires lib="gtk" version="4.14"/>
-  <requires lib="Adw" version="1.5"/>
+  <requires lib="Adw" version="1.7"/>
 
   <template class="LooseleafWindow" parent="AdwApplicationWindow">
     <property name="title">Looseleaf</property>
@@ -31,10 +31,254 @@
         <property name="sidebar">
           <object class="AdwToolbarView">
             <child type="top">
-              <object class="AdwHeaderBar"/>
+              <object class="AdwHeaderBar">
+                <property name="title-widget">
+                  <object class="AdwWindowTitle" id="inspector_title">
+                    <property name="title">App Details</property>
+                  </object>
+                </property>
+                <child type="end">
+                  <object class="GtkButton" id="inspector_close_button">
+                    <property name="icon-name">window-close-symbolic</property>
+                    <property name="tooltip-text">Close Details</property>
+                  </object>
+                </child>
+              </object>
             </child>
             <property name="content">
-              <object class="GtkBox"/>
+              <object class="GtkScrolledWindow">
+                <property name="hscrollbar-policy">never</property>
+                <property name="vexpand">true</property>
+                <property name="child">
+                  <object class="GtkBox">
+                    <property name="orientation">vertical</property>
+                    <property name="spacing">18</property>
+                    <property name="margin-top">16</property>
+                    <property name="margin-bottom">24</property>
+                    <property name="margin-start">16</property>
+                    <property name="margin-end">16</property>
+
+                    <child>
+                      <object class="GtkBox">
+                        <property name="orientation">horizontal</property>
+                        <property name="spacing">12</property>
+                        <property name="valign">center</property>
+                        <child>
+                          <object class="GtkImage" id="inspector_icon">
+                            <property name="pixel-size">48</property>
+                            <property name="icon-name">application-x-executable-symbolic</property>
+                            <style>
+                              <class name="icon-dropshadow"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">4</property>
+                            <property name="valign">center</property>
+                            <property name="hexpand">true</property>
+                            <child>
+                              <object class="GtkLabel" id="inspector_name">
+                                <property name="xalign">0</property>
+                                <property name="ellipsize">end</property>
+                                <style>
+                                  <class name="title-3"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkLabel" id="inspector_meta">
+                                <property name="xalign">0</property>
+                                <property name="ellipsize">end</property>
+                                <style>
+                                  <class name="dim-label"/>
+                                  <class name="caption"/>
+                                </style>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="GtkButton" id="inspector_launch_button">
+                        <property name="label">Launch</property>
+                        <property name="halign">start</property>
+                        <style>
+                          <class name="suggested-action"/>
+                          <class name="pill"/>
+                        </style>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="AdwPreferencesGroup" id="inspector_details_group">
+                        <property name="title">Details</property>
+                        <child>
+                          <object class="AdwActionRow" id="inspector_exec_row">
+                            <property name="title">Executable</property>
+                            <property name="use-markup">false</property>
+                            <property name="subtitle-selectable">true</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="inspector_cli_row">
+                            <property name="title">CLI Command</property>
+                            <property name="use-markup">false</property>
+                            <property name="subtitle-selectable">true</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="AdwPreferencesGroup" id="inspector_apparmor_group">
+                        <property name="title">AppArmor Sandbox Profile</property>
+                        <child>
+                          <object class="AdwActionRow" id="inspector_apparmor_status_row">
+                            <property name="title">Status</property>
+                            <property name="use-markup">false</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwExpanderRow" id="inspector_apparmor_preview_expander">
+                            <property name="title">Preview Profile File</property>
+                            <property name="use-markup">false</property>
+                            <child>
+                              <object class="GtkListBoxRow">
+                                <property name="activatable">false</property>
+                                <property name="selectable">false</property>
+                                <property name="child">
+                                  <object class="GtkBox">
+                                    <property name="orientation">vertical</property>
+                                    <property name="spacing">8</property>
+                                    <property name="margin-start">12</property>
+                                    <property name="margin-end">12</property>
+                                    <property name="margin-top">10</property>
+                                    <property name="margin-bottom">10</property>
+                                    <child>
+                                      <object class="GtkBox">
+                                        <property name="orientation">horizontal</property>
+                                        <property name="spacing">8</property>
+                                        <child>
+                                          <object class="GtkLabel">
+                                            <property name="label">Exact File Contents</property>
+                                            <property name="xalign">0</property>
+                                            <property name="hexpand">true</property>
+                                            <style>
+                                              <class name="dim-label"/>
+                                              <class name="caption"/>
+                                            </style>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="GtkButton" id="inspector_apparmor_expand_button">
+                                            <property name="icon-name">view-fullscreen-symbolic</property>
+                                            <property name="tooltip-text">Open Full Preview</property>
+                                            <property name="valign">center</property>
+                                            <style>
+                                              <class name="flat"/>
+                                            </style>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="GtkButton" id="inspector_apparmor_copy_button">
+                                            <property name="icon-name">edit-copy-symbolic</property>
+                                            <property name="tooltip-text">Copy Profile Contents</property>
+                                            <property name="valign">center</property>
+                                            <style>
+                                              <class name="flat"/>
+                                            </style>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkScrolledWindow">
+                                        <property name="hscrollbar-policy">automatic</property>
+                                        <property name="vscrollbar-policy">never</property>
+                                        <property name="propagate-natural-height">true</property>
+                                        <property name="propagate-natural-width">false</property>
+                                        <style>
+                                          <class name="apparmor-code-scroll"/>
+                                        </style>
+                                        <property name="child">
+                                          <object class="GtkLabel" id="inspector_apparmor_preview_label">
+                                            <property name="selectable">true</property>
+                                            <property name="wrap">false</property>
+                                            <property name="wrap-mode">word-char</property>
+                                            <property name="xalign">0</property>
+                                            <property name="yalign">0</property>
+                                            <property name="hexpand">true</property>
+                                            <style>
+                                              <class name="monospace"/>
+                                              <class name="apparmor-code-text"/>
+                                            </style>
+                                          </object>
+                                        </property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="GtkLabel" id="inspector_apparmor_note_label">
+                                        <property name="wrap">true</property>
+                                        <property name="xalign">0</property>
+                                        <property name="label">Grants only this exact executable path permission to create unprivileged user namespaces. Because Looseleaf installs apps in your home folder, other programs running as your user could modify that file.</property>
+                                        <style>
+                                          <class name="dim-label"/>
+                                          <class name="caption"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="inspector_apparmor_actions_row">
+                            <property name="title">System Profile</property>
+                            <property name="use-markup">false</property>
+                            <child type="suffix">
+                              <object class="GtkBox">
+                                <property name="orientation">horizontal</property>
+                                <property name="spacing">8</property>
+                                <property name="valign">center</property>
+                                <child>
+                                  <object class="AdwSpinner" id="inspector_apparmor_spinner">
+                                    <property name="visible">false</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkButton" id="inspector_apparmor_apply_button">
+                                    <property name="label">Add Profile…</property>
+                                    <property name="valign">center</property>
+                                    <style>
+                                      <class name="suggested-action"/>
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkButton" id="inspector_apparmor_remove_button">
+                                    <property name="label">Remove…</property>
+                                    <property name="valign">center</property>
+                                    <property name="visible">false</property>
+                                    <style>
+                                      <class name="destructive-action"/>
+                                    </style>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
             </property>
           </object>
         </property>
@@ -135,6 +379,53 @@
                                 </style>
                               </object>
                             </child>
+                          </object>
+                        </property>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkStackPage">
+                    <property name="name">library</property>
+                    <property name="child">
+                      <object class="GtkScrolledWindow">
+                        <property name="hscrollbar-policy">never</property>
+                        <property name="vexpand">true</property>
+                        <property name="child">
+                          <object class="AdwClamp">
+                            <property name="maximum-size">680</property>
+                            <property name="margin-top">24</property>
+                            <property name="margin-bottom">24</property>
+                            <property name="margin-start">16</property>
+                            <property name="margin-end">16</property>
+                            <property name="child">
+                              <object class="GtkBox">
+                                <property name="orientation">vertical</property>
+                                <property name="spacing">18</property>
+                                <child>
+                                  <object class="AdwPreferencesGroup" id="library_group">
+                                    <property name="title">Installed Applications</property>
+                                    <child>
+                                      <object class="GtkListBox" id="library_list_box">
+                                        <property name="selection-mode">none</property>
+                                        <style>
+                                          <class name="boxed-list"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwStatusPage" id="search_empty_page">
+                                    <property name="visible">false</property>
+                                    <property name="icon-name">system-search-symbolic</property>
+                                    <property name="title">No Matching Applications</property>
+                                    <property name="description">Try searching for another application name or command.</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </property>
                           </object>
                         </property>
                       </object>

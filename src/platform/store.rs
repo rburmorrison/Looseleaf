@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use tempfile::Builder;
 
 use crate::LooseleafError;
-use crate::core::types::AppManifest;
+use crate::core::types::{AppId, AppManifest};
 use crate::platform::fs_ops::{remove_any_path, write_file_atomic};
 use crate::platform::paths::LooseleafPaths;
 
 /// Filename of the per-application manifest stored inside `apps/<app-id>/`.
 pub const MANIFEST_FILE_NAME: &str = "looseleaf.toml";
+const MAX_MANIFEST_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Loads all valid `looseleaf.toml` manifests under `paths.apps_dir`.
 #[must_use]
@@ -28,10 +29,23 @@ pub fn load_all_manifests(paths: &LooseleafPaths) -> Vec<AppManifest> {
         }
 
         let manifest_path = entry.path().join(MANIFEST_FILE_NAME);
-        let Ok(contents) = fs::read_to_string(manifest_path) else {
+        let Ok(manifest_meta) = fs::symlink_metadata(&manifest_path) else {
             continue;
         };
-        if let Ok(manifest) = toml::from_str::<AppManifest>(&contents) {
+        if manifest_meta.file_type().is_symlink()
+            || !manifest_meta.is_file()
+            || manifest_meta.len() > MAX_MANIFEST_FILE_BYTES
+        {
+            continue;
+        }
+
+        let Ok(contents) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        if let Ok(manifest) = toml::from_str::<AppManifest>(&contents)
+            && AppId::parse(&manifest.app_id).is_ok()
+            && entry.file_name().to_string_lossy() == manifest.app_id
+        {
             manifests.push(manifest);
         }
     }

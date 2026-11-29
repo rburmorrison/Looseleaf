@@ -12,15 +12,19 @@ use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
 use looseleaf::LooseleafError;
+use looseleaf::app_service::apparmor::{inspect_installed_app_apparmor, launch_installed_app};
 use looseleaf::app_service::inspect::{StagedInspection, inspect_package};
 use looseleaf::app_service::install::{InstallOutcome, execute_install};
+use looseleaf::core::apparmor::{AppArmorAbi, AppArmorTargetResolution};
 use looseleaf::core::cli_wrapper::parse_wrapper_owner;
 use looseleaf::core::types::{
-    AppId, AppManifest, CliTargetState, LaunchConfig, ManifestPackageKind,
+    AppId, AppManifest, CliTargetState, DesktopConfig, LaunchConfig, ManifestPackageKind,
 };
 use looseleaf::extract::CancelToken;
+use looseleaf::extract::appimage::unpack_type2_appimage;
 use looseleaf::platform::cli::{inspect_cli_target, install_cli_exposure};
 use looseleaf::platform::paths::LooseleafPaths;
+use looseleaf::platform::store::{load_all_manifests, write_manifest_atomic};
 use looseleaf::ui::install_model::{
     AppImagePayloadMode, EnvironmentVariableEntry, InstallFormState, InstallPackageKind,
     InstallRequest, InstallTargetMode, SourceFileAction,
@@ -867,4 +871,679 @@ fn antigravity_downloads_smoke() {
             .is_file()
     );
     assert!(env.paths.cli_bin_dir.join("antigravity").exists());
+}
+
+#[test]
+fn detects_chromium_sandbox_and_generates_opt_in_apparmor_preview() {
+    let env = TestEnv::new();
+
+    // 1. Electron directory with chrome-sandbox
+    let electron_dir = env.root.join("ElectronSample-1.0");
+    fs::create_dir_all(&electron_dir).expect("Create electron dir");
+    fs::write(
+        electron_dir.join("electronsample"),
+        build_minimal_elf64_exec(),
+    )
+    .expect("Write main elf");
+    fs::set_permissions(
+        electron_dir.join("electronsample"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod main elf");
+    fs::write(
+        electron_dir.join("chrome-sandbox"),
+        build_minimal_elf64_exec(),
+    )
+    .expect("Write chrome-sandbox");
+    fs::set_permissions(
+        electron_dir.join("chrome-sandbox"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod chrome-sandbox");
+
+    let mut staged_dir = env.inspect(&electron_dir).expect("Inspect electron dir");
+    assert!(staged_dir.draft.detected_chromium_sandbox);
+    assert_eq!(
+        staged_dir.draft.chrome_sandbox_relpath.as_deref(),
+        Some("chrome-sandbox")
+    );
+    assert_eq!(
+        staged_dir.draft.sandbox_sibling_elf_relpath.as_deref(),
+        Some("electronsample")
+    );
+
+    // Simulate a userns-restricted Ubuntu host deterministically in the draft.
+    staged_dir.draft.host_apparmor_abi = Some(AppArmorAbi::V5_0);
+    let mut form_dir = InstallFormState::from_draft(&staged_dir.draft);
+    assert!(
+        !form_dir.fields.install_apparmor_profile,
+        "AppArmor profile must stay strictly opt-in (default OFF)"
+    );
+    let preview = form_dir
+        .apparmor_preview()
+        .expect("Preview available on Ubuntu host");
+    assert!(preview.is_prominent);
+    let expected_profile_path = format!(
+        "/etc/apparmor.d/looseleaf-u{}-electronsample",
+        staged_dir.draft.owner_uid
+    );
+    assert_eq!(preview.profile_file_path, expected_profile_path);
+    let rendered = preview.rendered_profile.expect("Rendered profile");
+    assert!(rendered.contains("payload/electronsample"));
+
+    form_dir.source_action = SourceFileAction::CopyKeepOriginal;
+    let req_dir = form_dir.validate().expect("Valid dir form");
+    assert!(!req_dir.install_apparmor_profile);
+    env.install(&req_dir, &staged_dir)
+        .expect("Install without AppArmor should succeed");
+
+    let installed_manifest: AppManifest = toml::from_str(
+        &fs::read_to_string(env.paths.apps_dir.join("electronsample/looseleaf.toml"))
+            .expect("Read installed manifest"),
+    )
+    .expect("Parse installed manifest");
+    assert!(installed_manifest.apparmor.is_none());
+
+    let post_summary = inspect_installed_app_apparmor(&env.paths, &installed_manifest);
+    assert!(post_summary.detected_chromium_sandbox);
+    assert_eq!(
+        post_summary.target_resolution,
+        AppArmorTargetResolution::Executable {
+            relpath: "payload/electronsample".to_owned(),
+        }
+    );
+
+    // 2. Archive containing chrome-sandbox
+    let arc_path = env.root.join("ElectronArc-1.0.tar.gz");
+    {
+        let file = File::create(&arc_path).expect("Create archive");
+        let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::default()));
+        append_tar_file(
+            &mut tar,
+            "ElectronArc/electronarc",
+            &build_minimal_elf64_exec(),
+            0o755,
+        );
+        append_tar_file(
+            &mut tar,
+            "ElectronArc/chrome-sandbox",
+            &build_minimal_elf64_exec(),
+            0o755,
+        );
+        tar.into_inner().expect("tar").finish().expect("gzip");
+    }
+    let staged_arc = env.inspect(&arc_path).expect("Inspect electron archive");
+    assert!(staged_arc.draft.detected_chromium_sandbox);
+    let _ = fs::remove_dir_all(&staged_arc.staging_dir);
+}
+
+#[test]
+fn detects_chromium_sandbox_in_type2_appimage_and_requires_unpacked_mode() {
+    let env = TestEnv::new();
+
+    // Type 2 AppImage containing chrome-sandbox + sibling ELF + AppRun script
+    let appimage_path = env.root.join("ElectronWidget-1.0.AppImage");
+    {
+        let mut elf_stub = build_minimal_elf64_exec();
+        elf_stub[8..11].copy_from_slice(b"AI\x02");
+
+        let mut writer = FilesystemWriter::default();
+        writer
+            .push_file(
+                Cursor::new(b"#!/bin/sh\nexec \"$HERE/widgetbin\" \"$@\"\n".to_vec()),
+                "AppRun",
+                NodeHeader::new(0o755, 0, 0, 0),
+            )
+            .expect("Push AppRun");
+        writer
+            .push_file(
+                Cursor::new(build_minimal_elf64_exec()),
+                "widgetbin",
+                NodeHeader::new(0o755, 0, 0, 0),
+            )
+            .expect("Push widgetbin ELF");
+        writer
+            .push_file(
+                Cursor::new(build_minimal_elf64_exec()),
+                "chrome-sandbox",
+                NodeHeader::new(0o755, 0, 0, 0),
+            )
+            .expect("Push chrome-sandbox");
+
+        let mut squashfs_buf = Cursor::new(Vec::new());
+        writer.write(&mut squashfs_buf).expect("Write SquashFS");
+
+        let mut out = File::create(&appimage_path).expect("Create AppImage");
+        out.write_all(&elf_stub).expect("Write ELF stub");
+        out.write_all(squashfs_buf.get_ref())
+            .expect("Append SquashFS");
+    }
+
+    let mut staged_ai = env
+        .inspect(&appimage_path)
+        .expect("Inspect electron AppImage");
+    assert!(staged_ai.draft.detected_chromium_sandbox);
+    assert_eq!(
+        staged_ai.draft.sandbox_sibling_elf_relpath.as_deref(),
+        Some("widgetbin")
+    );
+
+    staged_ai.draft.host_apparmor_abi = Some(AppArmorAbi::V5_0);
+    let mut form_ai = InstallFormState::from_draft(&staged_ai.draft);
+    assert_eq!(
+        form_ai
+            .apparmor_preview()
+            .expect("Single-file preview")
+            .target_resolution,
+        AppArmorTargetResolution::RequiresUnpackedAppImage
+    );
+
+    form_ai.fields.appimage_mode = AppImagePayloadMode::Unpacked;
+    assert_eq!(
+        form_ai
+            .apparmor_preview()
+            .expect("Unpacked preview")
+            .target_resolution,
+        AppArmorTargetResolution::Executable {
+            relpath: "payload/widgetbin".to_owned(),
+        }
+    );
+    let _ = fs::remove_dir_all(&staged_ai.staging_dir);
+}
+
+#[test]
+fn rejects_chained_symlinks_post_unwrap_escapes_and_moved_dir_escapes() {
+    let env = TestEnv::new();
+    let outside_secret = env.root.join("outside-secret");
+    fs::write(&outside_secret, "do-not-chmod").expect("Write outside file");
+    fs::set_permissions(&outside_secret, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+    // 1. Chained pivot symlink escape in tarball:
+    //    a/b/c/pivot -> ../../.. (lexically resolves to 'a')
+    //    AppRun -> a/b/c/pivot/../../outside-secret (lexically pops b, c, a -> outside!)
+    let chained_tar = env.root.join("chained-symlink.tar.gz");
+    {
+        let file = File::create(&chained_tar).expect("Create chained tar");
+        let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::default()));
+        append_tar_symlink(&mut tar, "a/b/c/pivot", "../../..");
+        append_tar_symlink(&mut tar, "AppRun", "a/b/c/pivot/../../outside-secret");
+        tar.into_inner().expect("tar").finish().expect("gzip");
+    }
+    env.inspect(&chained_tar)
+        .expect_err("Chained pivot symlink escape in tarball must be rejected");
+
+    // 2. Post-unwrap '..' symlink escape in tarball:
+    //    Wrapper/sub/escape -> ../../outside-secret (valid inside raw_dir, escapes payload/ after unwrap)
+    let unwrap_tar = env.root.join("unwrap-escape.tar.gz");
+    {
+        let file = File::create(&unwrap_tar).expect("Create unwrap tar");
+        let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::default()));
+        append_tar_file(&mut tar, "Wrapper/app", &build_minimal_elf64_exec(), 0o755);
+        append_tar_symlink(&mut tar, "Wrapper/sub/escape", "../../outside-secret");
+        tar.into_inner().expect("tar").finish().expect("gzip");
+    }
+    env.inspect(&unwrap_tar)
+        .expect_err("Post-unwrap symlink escape in tarball must be rejected");
+
+    // 3. Chained pivot symlink escape in Type 2 AppImage SquashFS
+    let chained_ai = env.root.join("ChainedEscape-1.0.AppImage");
+    {
+        let mut elf_stub = build_minimal_elf64_exec();
+        elf_stub[8..11].copy_from_slice(b"AI\x02");
+
+        let mut writer = FilesystemWriter::default();
+        writer
+            .push_dir("a", NodeHeader::new(0o755, 0, 0, 0))
+            .expect("Push dir a");
+        writer
+            .push_dir("a/b", NodeHeader::new(0o755, 0, 0, 0))
+            .expect("Push dir a/b");
+        writer
+            .push_dir("a/b/c", NodeHeader::new(0o755, 0, 0, 0))
+            .expect("Push dir a/b/c");
+        writer
+            .push_symlink("../../..", "a/b/c/pivot", NodeHeader::new(0o777, 0, 0, 0))
+            .expect("Push pivot symlink");
+        writer
+            .push_symlink(
+                "a/b/c/pivot/../../outside-secret",
+                "AppRun",
+                NodeHeader::new(0o777, 0, 0, 0),
+            )
+            .expect("Push AppRun chained symlink");
+
+        let mut squashfs_buf = Cursor::new(Vec::new());
+        writer.write(&mut squashfs_buf).expect("Write SquashFS");
+
+        let mut out = File::create(&chained_ai).expect("Create chained AppImage");
+        out.write_all(&elf_stub).expect("Write ELF stub");
+        out.write_all(squashfs_buf.get_ref())
+            .expect("Append SquashFS");
+    }
+    let dest_ai_payload = env.root.join("unpacked-chained");
+    unpack_type2_appimage(&chained_ai, &dest_ai_payload, &env.cancel, &|_, _| {})
+        .expect_err("Chained AppImage symlink must be rejected before chmod");
+    assert_eq!(
+        fs::metadata(&outside_secret)
+            .expect("Stat outside file")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "Outside file permissions must remain untouched"
+    );
+
+    // 4. Escaping symlink inside a MoveToManaged directory must be rejected
+    let escape_dir = env.root.join("EscapeMoveDir");
+    fs::create_dir_all(&escape_dir).expect("Create escape dir");
+    fs::write(escape_dir.join("app"), build_minimal_elf64_exec()).expect("Write exec");
+    fs::set_permissions(escape_dir.join("app"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    let staged_move = env.inspect(&escape_dir).expect("Inspect clean dir");
+    std::os::unix::fs::symlink("../../outside-secret", escape_dir.join("sneaky-link"))
+        .expect("Add escaping symlink");
+    let mut form_move = InstallFormState::from_draft(&staged_move.draft);
+    form_move.source_action = SourceFileAction::MoveToManaged;
+    let req_move = form_move.validate().expect("Valid form");
+    env.install(&req_move, &staged_move)
+        .expect_err("MoveToManaged must reject directory containing escaping symlink");
+    assert!(
+        escape_dir.exists(),
+        "Rejected source dir must remain in place"
+    );
+}
+
+#[test]
+fn nested_chrome_sandbox_and_shebang_script_resolve_to_sibling_elf_post_install() {
+    let env = TestEnv::new();
+
+    let app_src = env.root.join("NestedBrowser-1.0");
+    let lib_dir = app_src.join("usr/lib/nestedbrowser");
+    fs::create_dir_all(&lib_dir).expect("Create nested dir");
+    fs::write(
+        app_src.join("AppRun"),
+        "#!/bin/sh\nexec ./usr/lib/nestedbrowser/nestedbrowser \"$@\"\n",
+    )
+    .expect("Write AppRun");
+    fs::set_permissions(app_src.join("AppRun"), fs::Permissions::from_mode(0o755))
+        .expect("chmod AppRun");
+    fs::write(lib_dir.join("nestedbrowser"), build_minimal_elf64_exec()).expect("Write ELF");
+    fs::set_permissions(
+        lib_dir.join("nestedbrowser"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod ELF");
+    fs::write(lib_dir.join("chrome-sandbox"), build_minimal_elf64_exec())
+        .expect("Write chrome-sandbox");
+    fs::set_permissions(
+        lib_dir.join("chrome-sandbox"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod sandbox");
+
+    let staged = env.inspect(&app_src).expect("Inspect nested browser");
+    let mut form = InstallFormState::from_draft(&staged.draft);
+    form.fields.selected_executable = Some("AppRun".to_owned());
+    form.source_action = SourceFileAction::CopyKeepOriginal;
+    let req = form.validate().expect("Valid form");
+    env.install(&req, &staged).expect("Install nested browser");
+
+    let manifest = load_all_manifests(&env.paths)
+        .into_iter()
+        .find(|m| m.app_id == "nestedbrowser")
+        .expect("Manifest loaded");
+    let summary = inspect_installed_app_apparmor(&env.paths, &manifest);
+    assert!(summary.detected_chromium_sandbox);
+    assert_eq!(
+        summary.target_resolution,
+        AppArmorTargetResolution::Executable {
+            relpath: "payload/usr/lib/nestedbrowser/nestedbrowser".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn rejects_tampered_manifests_with_mismatched_ids_or_escaping_launch_paths() {
+    let env = TestEnv::new();
+
+    let mismatched_dir = env.paths.apps_dir.join("good-id");
+    fs::create_dir_all(mismatched_dir.join("payload")).expect("Create mismatched dir");
+    let mut mismatched = AppManifest {
+        schema_version: 1,
+        app_id: "other-id".to_owned(),
+        name: "Bad".to_owned(),
+        package_kind: ManifestPackageKind::Directory,
+        installed_at: "2026-11-28T00:00:00Z".to_owned(),
+        updated_at: "2026-11-28T00:00:00Z".to_owned(),
+        source_origin_name: "bad".to_owned(),
+        size_bytes: 10,
+        launch: LaunchConfig {
+            executable_relpath: "payload/app".to_owned(),
+            working_dir_relpath: "payload".to_owned(),
+            arguments: Vec::new(),
+            terminal: false,
+            env: std::collections::BTreeMap::new(),
+        },
+        desktop: DesktopConfig {
+            desktop_file_name: "looseleaf-other-id.desktop".to_owned(),
+            icon_file_name: None,
+            comment: None,
+            categories: Vec::new(),
+            startup_wm_class: None,
+            mime_types: Vec::new(),
+            cli_symlink_name: None,
+        },
+        apparmor: None,
+    };
+    write_manifest_atomic(&mismatched_dir, &mismatched).expect("Write mismatched manifest");
+    assert!(
+        load_all_manifests(&env.paths).is_empty(),
+        "load_all_manifests must ignore manifests whose app_id mismatches directory name"
+    );
+
+    mismatched.app_id = "good-id".to_owned();
+    mismatched.launch.executable_relpath = "/bin/sh".to_owned();
+    launch_installed_app(&env.paths, &mismatched)
+        .expect_err("Absolute executable_relpath must be rejected");
+
+    mismatched.launch.executable_relpath = "../../outside".to_owned();
+    launch_installed_app(&env.paths, &mismatched)
+        .expect_err("Traversal executable_relpath must be rejected");
+
+    let valid_exec = mismatched_dir.join("payload/app");
+    fs::write(&valid_exec, "#!/bin/sh\n").expect("Write exec");
+    fs::set_permissions(&valid_exec, fs::Permissions::from_mode(0o755)).expect("chmod");
+    mismatched.launch.executable_relpath = "payload/app".to_owned();
+    mismatched.launch.working_dir_relpath = "../../etc".to_owned();
+    launch_installed_app(&env.paths, &mismatched)
+        .expect_err("Traversal working_dir_relpath must be rejected");
+}
+
+#[test]
+fn rejects_chained_dangling_symlink_in_copy_keep_original_directory_install() {
+    let env = TestEnv::new();
+
+    let src_dir = env.root.join("DanglingCopy-1.0");
+    fs::create_dir_all(src_dir.join("a/b/c")).expect("Create nested dirs");
+    fs::write(src_dir.join("appbin"), build_minimal_elf64_exec()).expect("Write exec");
+    fs::set_permissions(src_dir.join("appbin"), fs::Permissions::from_mode(0o755))
+        .expect("chmod exec");
+    std::os::unix::fs::symlink("../../..", src_dir.join("a/b/c/pivot")).expect("Create pivot");
+    std::os::unix::fs::symlink("a/b/c/pivot/../../outside-target", src_dir.join("escape"))
+        .expect("Create chained escape");
+
+    let staged = env.inspect(&src_dir).expect("Inspect dir");
+    let mut form = InstallFormState::from_draft(&staged.draft);
+    form.source_action = SourceFileAction::CopyKeepOriginal;
+    let req = form.validate().expect("Valid form");
+
+    env.install(&req, &staged)
+        .expect_err("CopyKeepOriginal install with chained dangling escape must fail");
+    assert!(
+        !env.paths
+            .apps_dir
+            .join(req.app_name.to_lowercase())
+            .exists()
+    );
+}
+
+#[test]
+fn strips_world_writable_and_special_bits_on_archive_and_moved_dir_installs() {
+    let env = TestEnv::new();
+
+    // 1. Archive with 0777 dir and 0777 executable
+    let tar_path = env.root.join("PermArchive-1.0.tar.gz");
+    {
+        let file = File::create(&tar_path).expect("Create tar.gz");
+        let mut tar = tar::Builder::new(GzEncoder::new(file, Compression::default()));
+        let mut dir_hdr = tar::Header::new_gnu();
+        dir_hdr.set_entry_type(tar::EntryType::Directory);
+        dir_hdr.set_mode(0o777);
+        dir_hdr.set_size(0);
+        dir_hdr.set_cksum();
+        tar.append_data(&mut dir_hdr, "PermApp/sub", Cursor::new(&[]))
+            .expect("Append dir");
+        append_tar_file(
+            &mut tar,
+            "PermApp/sub/permapp",
+            &build_minimal_elf64_exec(),
+            0o777,
+        );
+        tar.into_inner().expect("tar").finish().expect("gzip");
+    }
+
+    let staged_arc = env.inspect(&tar_path).expect("Inspect tar.gz");
+    let form_arc = InstallFormState::from_draft(&staged_arc.draft);
+    let req_arc = form_arc.validate().expect("Valid archive form");
+    env.install(&req_arc, &staged_arc)
+        .expect("Archive install succeeds");
+
+    let sub_mode = fs::symlink_metadata(env.paths.apps_dir.join("permapp/payload/sub"))
+        .expect("Stat sub")
+        .permissions()
+        .mode();
+    let bin_mode = fs::symlink_metadata(env.paths.apps_dir.join("permapp/payload/sub/permapp"))
+        .expect("Stat bin")
+        .permissions()
+        .mode();
+    assert_eq!(sub_mode & 0o7022, 0, "Subdir must not keep o+w or g+w");
+    assert_eq!(bin_mode & 0o7022, 0, "Exec must not keep o+w or g+w");
+
+    // 2. MoveToManaged directory with 0777 dir and 0777 file
+    let dir_src = env.root.join("MovePerm-1.0");
+    let dir_sub = dir_src.join("bin");
+    fs::create_dir_all(&dir_sub).expect("Create dir_sub");
+    let moved_bin = dir_sub.join("moveperm");
+    fs::write(&moved_bin, build_minimal_elf64_exec()).expect("Write moved_bin");
+    fs::set_permissions(&moved_bin, fs::Permissions::from_mode(0o777)).expect("chmod 777 bin");
+    fs::set_permissions(&dir_sub, fs::Permissions::from_mode(0o777)).expect("chmod 777 dir");
+
+    let staged_dir = env.inspect(&dir_src).expect("Inspect dir_src");
+    let mut form_dir = InstallFormState::from_draft(&staged_dir.draft);
+    form_dir.source_action = SourceFileAction::MoveToManaged;
+    let req_dir = form_dir.validate().expect("Valid move form");
+    env.install(&req_dir, &staged_dir)
+        .expect("MoveToManaged dir install succeeds");
+
+    let moved_sub_mode = fs::symlink_metadata(env.paths.apps_dir.join("moveperm/payload/bin"))
+        .expect("Stat moved sub")
+        .permissions()
+        .mode();
+    let moved_bin_mode =
+        fs::symlink_metadata(env.paths.apps_dir.join("moveperm/payload/bin/moveperm"))
+            .expect("Stat moved bin")
+            .permissions()
+            .mode();
+    assert_eq!(moved_sub_mode & 0o7022, 0);
+    assert_eq!(moved_bin_mode & 0o7022, 0);
+}
+
+#[test]
+fn ignores_tampered_manifest_icon_traversal_during_update() {
+    let env = TestEnv::new();
+    let outside_icon = env.root.join("outside.png");
+    fs::write(&outside_icon, build_fake_png(64, 64, 1)).expect("Write outside icon");
+
+    let v1_dir = env.root.join("IconSafe-1.0");
+    fs::create_dir_all(&v1_dir).expect("Create v1 dir");
+    fs::write(v1_dir.join("iconsafe"), build_minimal_elf64_exec()).expect("Write v1 bin");
+    fs::set_permissions(v1_dir.join("iconsafe"), fs::Permissions::from_mode(0o755))
+        .expect("chmod v1");
+
+    let staged_v1 = env.inspect(&v1_dir).expect("Inspect v1");
+    let mut form_v1 = InstallFormState::from_draft(&staged_v1.draft);
+    form_v1.source_action = SourceFileAction::CopyKeepOriginal;
+    let req_v1 = form_v1.validate().expect("Valid v1");
+    env.install(&req_v1, &staged_v1).expect("Install v1");
+
+    // Tamper stored manifest to point outside icons_dir.
+    let app_dir = env.paths.apps_dir.join("iconsafe");
+    let mut manifest: AppManifest =
+        toml::from_str(&fs::read_to_string(app_dir.join("looseleaf.toml")).expect("Read manifest"))
+            .expect("Parse manifest");
+    manifest.desktop.icon_file_name = Some("../../outside.png".to_owned());
+    write_manifest_atomic(&app_dir, &manifest).expect("Write tampered manifest");
+
+    let v2_dir = env.root.join("IconSafe-2.0");
+    fs::create_dir_all(&v2_dir).expect("Create v2 dir");
+    fs::write(v2_dir.join("iconsafe"), build_minimal_elf64_exec()).expect("Write v2 bin");
+    fs::set_permissions(v2_dir.join("iconsafe"), fs::Permissions::from_mode(0o755))
+        .expect("chmod v2");
+
+    let staged_v2 = env.inspect(&v2_dir).expect("Inspect v2");
+    assert!(
+        !staged_v2
+            .draft
+            .icon_candidates
+            .iter()
+            .any(|cand| cand.id == looseleaf::ui::install_model::EXISTING_ICON_ID),
+        "Tampered escaping icon_file_name must not be loaded as existing icon candidate"
+    );
+
+    let mut form_v2 = InstallFormState::from_draft(&staged_v2.draft);
+    form_v2.source_action = SourceFileAction::CopyKeepOriginal;
+    let req_v2 = form_v2.validate().expect("Valid v2");
+    env.install(&req_v2, &staged_v2).expect("Install v2");
+
+    let desktop_text = fs::read_to_string(
+        env.paths
+            .applications_dir
+            .join("looseleaf-iconsafe.desktop"),
+    )
+    .expect("Read desktop entry");
+    assert!(!desktop_text.contains("outside.png"));
+}
+
+#[test]
+fn single_file_appimage_named_looseleaf_toml_uses_safe_fallback_name() {
+    let env = TestEnv::new();
+    let ai_path = env.root.join("looseleaf.toml");
+    {
+        let mut elf_stub = build_minimal_elf64_exec();
+        elf_stub[8..11].copy_from_slice(b"AI\x02");
+
+        let mut writer = FilesystemWriter::default();
+        writer
+            .push_file(
+                Cursor::new(build_minimal_elf64_exec()),
+                "AppRun",
+                NodeHeader::new(0o755, 0, 0, 0),
+            )
+            .expect("Push AppRun");
+
+        let mut squashfs_buf = Cursor::new(Vec::new());
+        writer.write(&mut squashfs_buf).expect("Write SquashFS");
+
+        let mut out = File::create(&ai_path).expect("Create AppImage named looseleaf.toml");
+        out.write_all(&elf_stub).expect("Write stub");
+        out.write_all(squashfs_buf.get_ref())
+            .expect("Append SquashFS");
+    }
+
+    let staged = env.inspect(&ai_path).expect("Inspect AppImage");
+    let mut form = InstallFormState::from_draft(&staged.draft);
+    form.set_app_name("Reserved Name App".to_owned());
+    form.source_action = SourceFileAction::CopyKeepOriginal;
+    let req = form.validate().expect("Valid form");
+    let outcome = env
+        .install(&req, &staged)
+        .expect("Single-file AppImage named looseleaf.toml must not collide with manifest");
+
+    let manifest_raw = fs::read_to_string(
+        env.paths
+            .apps_dir
+            .join(&outcome.app_id)
+            .join("looseleaf.toml"),
+    )
+    .expect("Manifest must still be valid TOML text");
+    let manifest: AppManifest = toml::from_str(&manifest_raw).expect("Parse manifest");
+    assert_ne!(manifest.launch.executable_relpath, "looseleaf.toml");
+    assert!(
+        env.paths
+            .apps_dir
+            .join(&outcome.app_id)
+            .join(&manifest.launch.executable_relpath)
+            .is_file()
+    );
+}
+
+#[test]
+fn filters_restricted_mime_handlers_and_uses_private_modes_for_user_files() {
+    let env = TestEnv::new();
+
+    let src_dir = env.root.join("HandlerApp-1.0");
+    fs::create_dir_all(&src_dir).expect("Create app dir");
+    fs::write(src_dir.join("handlerapp"), build_minimal_elf64_exec()).expect("Write exec");
+    fs::set_permissions(
+        src_dir.join("handlerapp"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod exec");
+    fs::write(src_dir.join("handlerapp.png"), build_fake_png(64, 64, 1)).expect("Write icon");
+    fs::write(
+        src_dir.join("handlerapp.desktop"),
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Handler App\n\
+         Exec=handlerapp\n\
+         Icon=handlerapp\n\
+         MimeType=x-scheme-handler/https;inode/directory;x-scheme-handler/myapp;text/plain;bad mime;\n",
+    )
+    .expect("Write desktop");
+
+    let staged = env.inspect(&src_dir).expect("Inspect app");
+    assert_eq!(
+        staged.draft.blocked_mime_types,
+        vec!["x-scheme-handler/https", "inode/directory"]
+    );
+    assert_eq!(
+        staged.draft.detected_preset.mime_types_text,
+        "x-scheme-handler/myapp; text/plain"
+    );
+
+    let mut form = InstallFormState::from_draft(&staged.draft);
+    form.source_action = SourceFileAction::CopyKeepOriginal;
+    form.fields
+        .environment_variables
+        .push(EnvironmentVariableEntry {
+            key: "APP_SECRET_TOKEN".to_owned(),
+            value: "secret-123".to_owned(),
+        });
+    let req = form.validate().expect("Valid form");
+    env.install(&req, &staged).expect("Install succeeds");
+
+    let desktop_path = env
+        .paths
+        .applications_dir
+        .join("looseleaf-handler-app.desktop");
+    let desktop_text = fs::read_to_string(&desktop_path).expect("Read desktop entry");
+    assert!(desktop_text.contains("MimeType=x-scheme-handler/myapp;text/plain;\n"));
+    assert!(!desktop_text.contains("x-scheme-handler/https"));
+    assert!(!desktop_text.contains("inode/directory"));
+    assert!(!desktop_text.contains("bad mime"));
+
+    let manifest_mode = fs::symlink_metadata(env.paths.apps_dir.join("handler-app/looseleaf.toml"))
+        .expect("Stat manifest")
+        .permissions()
+        .mode()
+        & 0o777;
+    let desktop_mode = fs::symlink_metadata(&desktop_path)
+        .expect("Stat desktop")
+        .permissions()
+        .mode()
+        & 0o777;
+    let icon_mode = fs::symlink_metadata(env.paths.icons_dir.join("handler-app.png"))
+        .expect("Stat icon")
+        .permissions()
+        .mode()
+        & 0o777;
+    let wrapper_mode = fs::symlink_metadata(env.paths.cli_bin_dir.join("handler-app"))
+        .expect("Stat CLI wrapper")
+        .permissions()
+        .mode()
+        & 0o777;
+
+    assert_eq!(manifest_mode, 0o600);
+    assert_eq!(desktop_mode, 0o600);
+    assert_eq!(icon_mode, 0o600);
+    assert_eq!(wrapper_mode, 0o700);
 }

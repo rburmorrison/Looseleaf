@@ -1,3 +1,4 @@
+pub mod apparmor;
 pub mod cli_wrapper;
 pub mod desktop_entry;
 pub mod elf;

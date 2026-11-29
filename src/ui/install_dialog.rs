@@ -6,12 +6,14 @@ use adw::subclass::prelude::*;
 use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 
+use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::ui::install_model::{
     AppImagePayloadMode, CliCommandOrigin, EXISTING_ICON_ID, EnvironmentVariableEntry, IconSource,
     InstallDialogStage, InstallFormState, InstallInspectionDraft, InstallRequest,
     InstallTargetMode, InstallValidationIssue, SourceFileAction, format_byte_size,
     is_valid_cli_command,
 };
+use crate::ui::{present_apparmor_preview_dialog, update_apparmor_preview_label};
 
 #[derive(Clone)]
 pub(super) struct EnvRowWidgets {
@@ -83,6 +85,12 @@ mod imp {
         #[template_child]
         pub categories_row: TemplateChild<adw::EntryRow>,
         #[template_child]
+        pub mime_types_row: TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub mime_types_notice_row: TemplateChild<gtk4::ListBoxRow>,
+        #[template_child]
+        pub mime_types_notice_label: TemplateChild<gtk4::Label>,
+        #[template_child]
         pub wm_class_row: TemplateChild<adw::EntryRow>,
         #[template_child]
         pub terminal_row: TemplateChild<adw::SwitchRow>,
@@ -94,6 +102,24 @@ mod imp {
         pub cli_warning_row: TemplateChild<gtk4::ListBoxRow>,
         #[template_child]
         pub cli_warning_label: TemplateChild<gtk4::Label>,
+        #[template_child]
+        pub configure_box: TemplateChild<gtk4::Box>,
+        #[template_child]
+        pub core_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub advanced_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub apparmor_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub apparmor_switch_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub apparmor_preview_expander: TemplateChild<adw::ExpanderRow>,
+        #[template_child]
+        pub apparmor_expand_button: TemplateChild<gtk4::Button>,
+        #[template_child]
+        pub apparmor_copy_button: TemplateChild<gtk4::Button>,
+        #[template_child]
+        pub apparmor_preview_label: TemplateChild<gtk4::Label>,
         #[template_child]
         pub installing_title_label: TemplateChild<gtk4::Label>,
         #[template_child]
@@ -232,7 +258,8 @@ impl LooseleafInstallDialog {
             }
             InstallDialogStage::Error { title, detail } => {
                 imp.error_status_page.set_title(&title);
-                imp.error_status_page.set_description(Some(&detail));
+                let escaped_detail = glib::markup_escape_text(&detail);
+                imp.error_status_page.set_description(Some(&escaped_detail));
                 imp.smart_match_banner.set_revealed(false);
                 imp.validation_banner.set_revealed(false);
             }
@@ -293,6 +320,7 @@ impl LooseleafInstallDialog {
     fn connect_signals(&self) {
         self.connect_header_and_picker_signals();
         self.connect_core_form_signals();
+        self.connect_apparmor_signals();
         self.connect_advanced_signals();
         self.connect_closed(Self::emit_cancel_once);
     }
@@ -367,6 +395,7 @@ impl LooseleafInstallDialog {
                 }
 
                 dialog.refresh_cli_conflict();
+                dialog.refresh_apparmor_ui();
                 dialog.revalidate_and_refresh();
             }
         ));
@@ -382,6 +411,7 @@ impl LooseleafInstallDialog {
                         .get(selected_index)
                         .map(|candidate| candidate.relative_path.clone());
                 }) {
+                    dialog.refresh_apparmor_ui();
                     dialog.revalidate_and_refresh();
                 }
             }
@@ -412,13 +442,57 @@ impl LooseleafInstallDialog {
             #[weak(rename_to = dialog)]
             self,
             move |row| {
-                dialog.mutate_form_state(|state| {
+                if dialog.mutate_form_state(|state| {
                     state.fields.appimage_mode = if row.is_active() {
                         AppImagePayloadMode::Unpacked
                     } else {
                         AppImagePayloadMode::SingleFile
                     };
-                });
+                }) {
+                    dialog.refresh_apparmor_ui();
+                    dialog.revalidate_and_refresh();
+                }
+            }
+        ));
+    }
+
+    fn connect_apparmor_signals(&self) {
+        let imp = self.imp();
+
+        imp.apparmor_switch_row.connect_active_notify(glib::clone!(
+            #[weak(rename_to = dialog)]
+            self,
+            move |row| {
+                if dialog.mutate_form_state(|state| {
+                    state.fields.install_apparmor_profile = row.is_active();
+                }) {
+                    dialog.refresh_apparmor_ui();
+                    dialog.revalidate_and_refresh();
+                }
+            }
+        ));
+
+        imp.apparmor_expand_button.connect_clicked(glib::clone!(
+            #[weak(rename_to = dialog)]
+            self,
+            move |_| {
+                let imp = dialog.imp();
+                let text = imp.apparmor_preview_label.text();
+                if !text.is_empty() {
+                    let path = imp.apparmor_preview_expander.subtitle().to_string();
+                    present_apparmor_preview_dialog(&dialog, &path, &text);
+                }
+            }
+        ));
+
+        imp.apparmor_copy_button.connect_clicked(glib::clone!(
+            #[weak(rename_to = dialog)]
+            self,
+            move |_| {
+                let text = dialog.imp().apparmor_preview_label.text();
+                if !text.is_empty() {
+                    dialog.clipboard().set_text(&text);
+                }
             }
         ));
     }
@@ -431,6 +505,9 @@ impl LooseleafInstallDialog {
         });
         self.connect_entry_row(&imp.categories_row, false, |state, text| {
             state.fields.categories_text = text;
+        });
+        self.connect_entry_row(&imp.mime_types_row, true, |state, text| {
+            state.fields.mime_types_text = text;
         });
         self.connect_entry_row(&imp.wm_class_row, false, |state, text| {
             state.fields.startup_wm_class = text;
@@ -544,6 +621,17 @@ impl LooseleafInstallDialog {
         imp.launch_args_row
             .set_text(&state.fields.launch_arguments_text);
         imp.categories_row.set_text(&state.fields.categories_text);
+        imp.mime_types_row.set_text(&state.fields.mime_types_text);
+        if state.blocked_mime_types.is_empty() {
+            imp.mime_types_notice_row.set_visible(false);
+            imp.mime_types_notice_label.set_text("");
+        } else {
+            imp.mime_types_notice_label.set_text(&format!(
+                "Blocked automatic registration of system handlers: {}. Add them above only if you trust this app.",
+                state.blocked_mime_types.join(", ")
+            ));
+            imp.mime_types_notice_row.set_visible(true);
+        }
         imp.wm_class_row.set_text(&state.fields.startup_wm_class);
         imp.terminal_row.set_active(state.fields.run_in_terminal);
         imp.cli_symlink_row
@@ -571,7 +659,106 @@ impl LooseleafInstallDialog {
         self.refresh_preview_icon();
         self.refresh_smart_match_and_headers();
         self.refresh_cli_conflict();
+        self.refresh_apparmor_ui();
         self.revalidate_and_refresh();
+    }
+
+    fn refresh_apparmor_ui(&self) {
+        let imp = self.imp();
+        let preview_opt = imp
+            .form_state
+            .borrow()
+            .as_ref()
+            .and_then(InstallFormState::apparmor_preview);
+        let opt_in_active = imp
+            .form_state
+            .borrow()
+            .as_ref()
+            .is_some_and(|state| state.fields.install_apparmor_profile);
+
+        let Some(preview) = preview_opt else {
+            imp.apparmor_group.set_visible(false);
+            return;
+        };
+
+        imp.apparmor_group.set_visible(true);
+        if preview.is_prominent {
+            imp.configure_box
+                .reorder_child_after(&*imp.apparmor_group, Some(&*imp.core_group));
+            imp.apparmor_group.set_description(Some(
+                "Chromium/Electron sandbox detected. Ubuntu restricts unprivileged user namespaces, so this app may fail to launch without a profile. Leave off to test without it first, or enable to install one (prompts for administrator password).",
+            ));
+        } else {
+            imp.configure_box
+                .reorder_child_after(&*imp.apparmor_group, Some(&*imp.advanced_group));
+            imp.apparmor_group.set_description(Some(
+                "Optional. Only needed on Ubuntu for apps that use unprivileged user namespaces (such as Chromium or Electron).",
+            ));
+        }
+
+        imp.is_syncing_ui.set(true);
+        let mut clear_opt_in = false;
+        match (&preview.target_resolution, &preview.state) {
+            (AppArmorTargetResolution::RequiresUnpackedAppImage, _) => {
+                clear_opt_in = true;
+                imp.apparmor_switch_row.set_title("Create AppArmor Profile");
+                imp.apparmor_switch_row.set_subtitle(
+                    "Enable Install Unpacked above to create a per-app profile (single-file AppImages run from temporary /tmp mounts).",
+                );
+                imp.apparmor_switch_row.set_active(false);
+                imp.apparmor_switch_row.set_sensitive(false);
+            }
+            (_, AppArmorManagedState::InstalledCurrent) => {
+                imp.apparmor_switch_row.set_title("AppArmor Profile Active");
+                imp.apparmor_switch_row.set_subtitle(
+                    "Already installed for this executable. No administrator password is needed for updates.",
+                );
+                imp.apparmor_switch_row.set_active(true);
+                imp.apparmor_switch_row.set_sensitive(false);
+            }
+            (_, AppArmorManagedState::UnownedConflict) => {
+                clear_opt_in = true;
+                imp.apparmor_switch_row.set_title("Create AppArmor Profile");
+                imp.apparmor_switch_row.set_subtitle(
+                    "Another file already exists at this path, so Looseleaf will not overwrite it.",
+                );
+                imp.apparmor_switch_row.set_active(false);
+                imp.apparmor_switch_row.set_sensitive(false);
+            }
+            (_, AppArmorManagedState::InstalledStale { .. }) => {
+                imp.apparmor_switch_row.set_title("Update AppArmor Profile");
+                imp.apparmor_switch_row.set_subtitle(if opt_in_active {
+                    "Will prompt for administrator password during installation to update this profile."
+                } else {
+                    "Existing profile points to a different path. Turn on to update it during installation."
+                });
+                imp.apparmor_switch_row.set_active(opt_in_active);
+                imp.apparmor_switch_row.set_sensitive(true);
+            }
+            (_, AppArmorManagedState::NotInstalled) => {
+                imp.apparmor_switch_row.set_title("Create AppArmor Profile");
+                imp.apparmor_switch_row.set_subtitle(if opt_in_active {
+                    "Will prompt for your administrator password during installation to create and load this file."
+                } else {
+                    "Off by default. Turn on to create and load this profile during installation."
+                });
+                imp.apparmor_switch_row.set_active(opt_in_active);
+                imp.apparmor_switch_row.set_sensitive(true);
+            }
+        }
+        imp.is_syncing_ui.set(false);
+        if clear_opt_in && let Some(state) = imp.form_state.borrow_mut().as_mut() {
+            state.fields.install_apparmor_profile = false;
+        }
+
+        imp.apparmor_preview_expander
+            .set_subtitle(&preview.profile_file_path);
+        update_apparmor_preview_label(
+            &imp.apparmor_preview_label,
+            &imp.apparmor_copy_button,
+            &imp.apparmor_expand_button,
+            preview.rendered_profile.as_deref().map_err(String::as_str),
+        );
     }
 
     fn rebuild_executable_dropdown(&self) {
@@ -909,6 +1096,7 @@ impl LooseleafInstallDialog {
         imp.name_row.remove_css_class("error");
         imp.executable_row.remove_css_class("error");
         imp.launch_args_row.remove_css_class("error");
+        imp.mime_types_row.remove_css_class("error");
         imp.cli_command_row.remove_css_class("error");
         imp.cli_warning_row.set_visible(false);
         for row in imp.env_row_widgets.borrow().iter() {
@@ -944,6 +1132,9 @@ impl LooseleafInstallDialog {
                         InstallValidationIssue::UnclosedArgumentQuote => {
                             imp.launch_args_row.add_css_class("error");
                         }
+                        InstallValidationIssue::InvalidMimeType { .. } => {
+                            imp.mime_types_row.add_css_class("error");
+                        }
                         InstallValidationIssue::InvalidEnvironmentKey { row_index, .. }
                         | InstallValidationIssue::EmptyEnvironmentKeyWithValue { row_index } => {
                             if let Some(row) = imp.env_row_widgets.borrow().get(*row_index) {
@@ -957,6 +1148,7 @@ impl LooseleafInstallDialog {
                             imp.cli_warning_label.set_text(&issue.user_message());
                             imp.cli_warning_row.set_visible(true);
                         }
+                        InstallValidationIssue::AppArmorProfileUnavailable { .. } => {}
                     }
                 }
             }
@@ -1062,6 +1254,7 @@ impl LooseleafInstallDialog {
                     }
 
                     dialog.rebuild_executable_dropdown();
+                    dialog.refresh_apparmor_ui();
                     dialog.revalidate_and_refresh();
                 }
             ),

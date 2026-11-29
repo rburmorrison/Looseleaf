@@ -5,26 +5,32 @@ use std::path::{Path, PathBuf};
 use jiff::{Timestamp, Unit};
 
 use crate::LooseleafError;
+use crate::app_service::apparmor::resolve_contained_app_path;
+use crate::core::apparmor::{AppArmorManagedState, profile_file_name};
 use crate::core::desktop_entry::{DesktopEntrySpec, render_desktop_entry};
 use crate::core::heuristics::{derive_cli_slug, path_display_name};
 use crate::core::image_probe::IconFormat;
 use crate::core::safety::sanitize_archive_relpath;
 use crate::core::types::{
-    AppId, AppManifest, DesktopConfig, LaunchConfig, MANIFEST_SCHEMA_VERSION, ManifestPackageKind,
+    AppArmorConfig, AppId, AppManifest, DesktopConfig, LaunchConfig, MANIFEST_SCHEMA_VERSION,
+    ManifestPackageKind,
 };
 use crate::core::update_match::allocate_unique_app_id;
-use crate::extract::CancelToken;
 use crate::extract::appimage::unpack_type2_appimage;
+use crate::extract::{CancelToken, verify_all_symlinks_contained};
+use crate::platform::apparmor::{
+    current_effective_uid, inspect_installed_profile_state, install_profile_via_pkexec,
+};
 use crate::platform::cli::{
     ensure_cli_target_available, install_cli_exposure, remove_cli_exposure_if_owned,
 };
 use crate::platform::desktop::{
     install_icon_file, list_app_icon_paths, refresh_desktop_database_best_effort, remove_app_icons,
-    write_desktop_entry_atomic,
+    resolve_managed_icon_path, write_desktop_entry_atomic,
 };
 use crate::platform::fs_ops::{
     compute_dir_size_bytes, copy_recursive, ensure_executable_mode, move_path_or_copy_fallback,
-    remove_any_path, trash_path,
+    remove_any_path, sanitize_tree_permissions, trash_path,
 };
 use crate::platform::paths::LooseleafPaths;
 use crate::platform::store::{load_all_manifests, write_manifest_atomic};
@@ -281,7 +287,7 @@ pub fn execute_install(
     tx.phase = CommitPhase::MetadataUpdated;
     let icon_file_name =
         install_or_clear_icon(paths, &app_id, staged_icon_path.as_deref(), update_manifest)?;
-    let launch_config = write_staged_manifest_and_build_launch(
+    let mut manifest = write_staged_manifest_and_build_launch(
         &tx.commit_dir,
         &app_id,
         request,
@@ -312,16 +318,22 @@ pub fn execute_install(
         return Err(err);
     }
 
-    commit_desktop_and_cli(&mut tx, request, &launch_config, icon_file_name.as_deref())?;
+    commit_desktop_and_cli(
+        &mut tx,
+        request,
+        &manifest.launch,
+        icon_file_name.as_deref(),
+    )?;
 
-    on_progress(InstallProgress {
-        message: "Refreshing desktop launcher…".to_owned(),
-        fraction: Some(0.95),
-    });
-    refresh_desktop_database_best_effort(paths);
-
-    let warning = apply_post_install_source_action(request, staged.remove_source_after_commit);
-    tx.finish();
+    let warning = finalize_post_commit_steps(
+        paths,
+        &app_id,
+        request,
+        staged.remove_source_after_commit,
+        tx,
+        &mut manifest,
+        on_progress,
+    );
 
     on_progress(InstallProgress {
         message: "Done".to_owned(),
@@ -334,6 +346,42 @@ pub fn execute_install(
         was_update,
         warning,
     })
+}
+
+fn finalize_post_commit_steps(
+    paths: &LooseleafPaths,
+    app_id: &AppId,
+    request: &InstallRequest,
+    remove_source_after_commit: bool,
+    tx: CommitTransaction<'_>,
+    manifest: &mut AppManifest,
+    on_progress: &dyn Fn(InstallProgress),
+) -> Option<String> {
+    on_progress(InstallProgress {
+        message: "Refreshing desktop launcher…".to_owned(),
+        fraction: Some(0.95),
+    });
+    refresh_desktop_database_best_effort(paths);
+
+    let mut warnings = Vec::new();
+    if let Some(source_warn) = apply_post_install_source_action(request, remove_source_after_commit)
+    {
+        warnings.push(source_warn);
+    }
+    tx.finish();
+
+    if request.install_apparmor_profile {
+        on_progress(InstallProgress {
+            message: "Waiting for administrator authentication for AppArmor profile…".to_owned(),
+            fraction: Some(0.97),
+        });
+        if let Some(apparmor_warn) = apply_opt_in_apparmor_profile(paths, app_id, request, manifest)
+        {
+            warnings.push(apparmor_warn);
+        }
+    }
+
+    (!warnings.is_empty()).then(|| warnings.join(" "))
 }
 
 fn resolve_target_app_id(
@@ -376,9 +424,17 @@ fn snapshot_selected_icon(
 
     if let Some(manifest) = update_manifest
         && let Some(existing_name) = &manifest.desktop.icon_file_name
-        && paths.icons_dir.join(existing_name) == *path
+        && let Some(managed_path) = resolve_managed_icon_path(paths, existing_name)
+        && fs::canonicalize(path).ok().as_ref() == Some(&managed_path)
     {
-        return Ok(Some(path.clone()));
+        return Ok(Some(managed_path));
+    }
+
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > 10 * 1024 * 1024 {
+        return Err(LooseleafError::Message(
+            "Selected icon file must be a regular file of at most 10 MiB.".to_owned(),
+        ));
     }
 
     let bytes = fs::read(path)?;
@@ -436,7 +492,11 @@ fn stage_payload_into_commit(
                 let is_symlink_dir = fs::symlink_metadata(&request.source_path)?
                     .file_type()
                     .is_symlink();
+                if !is_symlink_dir {
+                    verify_all_symlinks_contained(&request.source_path)?;
+                }
                 if !is_symlink_dir && fs::rename(&request.source_path, &commit_payload).is_ok() {
+                    sanitize_tree_permissions(&commit_payload)?;
                     moved_directory_source = Some(request.source_path.clone());
                 } else {
                     copy_recursive(&request.source_path, &commit_payload, cancel)?;
@@ -524,7 +584,7 @@ fn stage_single_file_payload(
         .source_path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && name != "looseleaf.toml" && name != "payload")
         .unwrap_or(fallback_name);
 
     let (dest_dir, working_dir_relpath, executable_relpath, manifest_kind) = if is_appimage {
@@ -623,7 +683,9 @@ fn install_or_clear_icon(
 
     if let Some(kept_name) = update_manifest
         .and_then(|m| m.desktop.icon_file_name.as_deref())
-        .filter(|name| paths.icons_dir.join(name) == icon_path)
+        .filter(|name| {
+            resolve_managed_icon_path(paths, name).is_some_and(|managed| managed == icon_path)
+        })
     {
         return Ok(Some(kept_name.to_owned()));
     }
@@ -638,7 +700,7 @@ fn write_staged_manifest_and_build_launch(
     staged: &StagedPayload,
     icon_file_name: Option<&str>,
     update_manifest: Option<&AppManifest>,
-) -> Result<LaunchConfig, LooseleafError> {
+) -> Result<AppManifest, LooseleafError> {
     let now_timestamp = current_utc_timestamp();
     let installed_at =
         update_manifest.map_or_else(|| now_timestamp.clone(), |m| m.installed_at.clone());
@@ -669,7 +731,7 @@ fn write_staged_manifest_and_build_launch(
         updated_at: now_timestamp,
         source_origin_name: path_display_name(&request.source_path),
         size_bytes: compute_dir_size_bytes(commit_dir),
-        launch: launch_config.clone(),
+        launch: launch_config,
         desktop: DesktopConfig {
             desktop_file_name: format!("looseleaf-{app_id}.desktop"),
             icon_file_name: icon_file_name.map(str::to_owned),
@@ -679,10 +741,77 @@ fn write_staged_manifest_and_build_launch(
             mime_types: request.mime_types.clone(),
             cli_symlink_name: request.cli_symlink_name.clone(),
         },
+        apparmor: update_manifest.and_then(|m| m.apparmor.clone()),
     };
 
     write_manifest_atomic(commit_dir, &manifest)?;
-    Ok(launch_config)
+    Ok(manifest)
+}
+
+fn apply_opt_in_apparmor_profile(
+    paths: &LooseleafPaths,
+    app_id: &AppId,
+    request: &InstallRequest,
+    manifest: &mut AppManifest,
+) -> Option<String> {
+    if request.package_kind == InstallPackageKind::AppImage && !request.install_unpacked {
+        return Some(
+            "AppArmor profile skipped: single-file AppImages must use Install Unpacked.".to_owned(),
+        );
+    }
+
+    let target_relpath = request
+        .apparmor_target_relpath
+        .as_deref()
+        .unwrap_or(&manifest.launch.executable_relpath)
+        .to_owned();
+    let app_dir = paths.apps_dir.join(app_id.as_str());
+    let canonical_target = match resolve_contained_app_path(&app_dir, &target_relpath) {
+        Ok(path) if path.is_file() => path,
+        Ok(path) => {
+            return Some(format!(
+                "AppArmor profile skipped: target “{}” is not a regular file.",
+                path.display()
+            ));
+        }
+        Err(err) => return Some(format!("AppArmor profile could not be installed: {err}")),
+    };
+
+    let owner_uid = current_effective_uid();
+    if matches!(
+        inspect_installed_profile_state(app_id, owner_uid, &canonical_target),
+        AppArmorManagedState::InstalledCurrent
+    ) {
+        let expected_cfg = AppArmorConfig {
+            profile_file_name: profile_file_name(app_id, owner_uid),
+            target_executable_relpath: target_relpath,
+        };
+        if manifest.apparmor.as_ref() != Some(&expected_cfg) {
+            manifest.apparmor = Some(expected_cfg);
+            let _ = write_manifest_atomic(&app_dir, manifest);
+        }
+        return None;
+    }
+
+    match install_profile_via_pkexec(app_id, &canonical_target) {
+        Ok(()) => {
+            manifest.apparmor = Some(AppArmorConfig {
+                profile_file_name: profile_file_name(app_id, owner_uid),
+                target_executable_relpath: target_relpath,
+            });
+            if let Err(err) = write_manifest_atomic(&app_dir, manifest) {
+                return Some(format!(
+                    "AppArmor profile installed, but could not update manifest: {err}"
+                ));
+            }
+            None
+        }
+        Err(LooseleafError::Cancelled) => Some(
+            "AppArmor profile skipped because authentication was cancelled. You can add it later from App Details."
+                .to_owned(),
+        ),
+        Err(err) => Some(format!("AppArmor profile could not be installed: {err}")),
+    }
 }
 
 fn commit_desktop_and_cli(

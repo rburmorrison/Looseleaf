@@ -8,13 +8,14 @@ use crate::LooseleafError;
 use crate::core::heuristics::{ICON_PRUNED_DIRS, RawIconCandidate, is_dir_name_pruned};
 use crate::core::image_probe::IconFormat;
 use crate::core::types::ElectronPackageMetadata;
-use crate::extract::{CancelToken, cache_icon_candidate};
+use crate::extract::{CancelToken, IconCacheBudget, cache_icon_candidate};
 
 const ASAR_PICKLE_HEADER_SIZE_PREFIX: u32 = 4;
 const MAX_ASAR_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_ICON_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ASAR_DEPTH: usize = 4;
+const MAX_ASAR_ENTRIES_VISITED: usize = 10_000;
 
 /// Metadata and extracted icon candidates discovered inside an Electron `app.asar`.
 #[derive(Debug, Clone, Default)]
@@ -132,52 +133,73 @@ impl AsarArchive {
         files_map: &serde_json::Map<String, Value>,
         prefix: &str,
         depth: usize,
-        icon_out_dir: &Path,
-        cancel: &CancelToken,
-        out: &mut Vec<RawIconCandidate>,
+        ctx: &mut AsarIconScanContext<'_>,
     ) -> Result<(), LooseleafError> {
-        if depth > MAX_ASAR_DEPTH {
+        if depth > MAX_ASAR_DEPTH
+            || ctx.budget.is_exhausted()
+            || ctx.visited_entries >= MAX_ASAR_ENTRIES_VISITED
+        {
             return Ok(());
         }
 
         for (name, value) in files_map {
-            if cancel.is_cancelled() {
+            if ctx.cancel.is_cancelled() {
                 return Err(LooseleafError::Cancelled);
             }
+            if ctx.budget.is_exhausted() || ctx.visited_entries >= MAX_ASAR_ENTRIES_VISITED {
+                break;
+            }
+            ctx.visited_entries += 1;
 
             if let Some(child_files) = value.get("files").and_then(Value::as_object) {
                 if is_dir_name_pruned(name, ICON_PRUNED_DIRS) {
                     continue;
                 }
                 let next_prefix = join_virtual_path(prefix, name);
-                self.collect_icons(
-                    child_files,
-                    &next_prefix,
-                    depth + 1,
-                    icon_out_dir,
-                    cancel,
-                    out,
-                )?;
+                self.collect_icons(child_files, &next_prefix, depth + 1, ctx)?;
                 continue;
             }
 
             let Some(format) = IconFormat::from_path(Path::new(name)) else {
                 continue;
             };
+            let Some(entry_size) = value.get("size").and_then(Value::as_u64) else {
+                continue;
+            };
+            if entry_size == 0
+                || entry_size > MAX_ICON_ENTRY_BYTES
+                || !ctx.budget.can_fit(entry_size)
+            {
+                continue;
+            }
             let Some(bytes) = self.read_entry_bytes(value, MAX_ICON_ENTRY_BYTES) else {
                 continue;
             };
 
             let virtual_relpath = format!("resources/app.asar/{}", join_virtual_path(prefix, name));
-            if let Some(candidate) =
-                cache_icon_candidate(icon_out_dir, virtual_relpath, format, &bytes, false, true)?
-            {
-                out.push(candidate);
+            if let Some(candidate) = cache_icon_candidate(
+                ctx.icon_out_dir,
+                virtual_relpath,
+                format,
+                &bytes,
+                false,
+                true,
+                ctx.budget,
+            )? {
+                ctx.out.push(candidate);
             }
         }
 
         Ok(())
     }
+}
+
+struct AsarIconScanContext<'a> {
+    icon_out_dir: &'a Path,
+    cancel: &'a CancelToken,
+    budget: &'a mut IconCacheBudget,
+    visited_entries: usize,
+    out: Vec<RawIconCandidate>,
 }
 
 /// Passively parses an Electron `.asar` archive without executing any JavaScript or binaries.
@@ -191,6 +213,16 @@ pub fn inspect_asar(
     icon_out_dir: &Path,
     cancel: &CancelToken,
 ) -> Result<AsarInspection, LooseleafError> {
+    let mut budget = IconCacheBudget::default();
+    inspect_asar_with_budget(asar_path, icon_out_dir, cancel, &mut budget)
+}
+
+pub(crate) fn inspect_asar_with_budget(
+    asar_path: &Path,
+    icon_out_dir: &Path,
+    cancel: &CancelToken,
+    budget: &mut IconCacheBudget,
+) -> Result<AsarInspection, LooseleafError> {
     let (mut archive, root_value) = AsarArchive::open(asar_path)?;
     let Some(root_files) = root_value.get("files").and_then(Value::as_object).cloned() else {
         return Err(LooseleafError::Message(
@@ -199,12 +231,18 @@ pub fn inspect_asar(
     };
 
     let package_metadata = archive.read_package_json(&root_files);
-    let mut icons = Vec::new();
-    archive.collect_icons(&root_files, "", 0, icon_out_dir, cancel, &mut icons)?;
+    let mut ctx = AsarIconScanContext {
+        icon_out_dir,
+        cancel,
+        budget,
+        visited_entries: 0,
+        out: Vec::new(),
+    };
+    archive.collect_icons(&root_files, "", 0, &mut ctx)?;
 
     Ok(AsarInspection {
         package_metadata,
-        icons,
+        icons: ctx.out,
     })
 }
 
@@ -228,5 +266,93 @@ fn join_virtual_path(prefix: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{prefix}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Write;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::extract::{MAX_CACHED_ICON_BYTES_PER_INSPECTION, MAX_CACHED_ICONS_PER_INSPECTION};
+
+    fn write_synthetic_asar(path: &Path, files: &Value, payload: &[u8]) {
+        let json_bytes = serde_json::to_vec(&json!({ "files": files })).expect("Serialize index");
+        let json_len = u32::try_from(json_bytes.len()).expect("JSON len fits u32");
+        let pickle_size = json_len + 8;
+
+        let mut file = File::create(path).expect("Create synthetic asar");
+        file.write_all(&4_u32.to_le_bytes()).expect("Prefix");
+        file.write_all(&pickle_size.to_le_bytes())
+            .expect("Pickle size");
+        file.write_all(&(json_len + 4).to_le_bytes())
+            .expect("Inner len");
+        file.write_all(&json_len.to_le_bytes()).expect("JSON len");
+        file.write_all(&json_bytes).expect("JSON");
+        file.write_all(payload).expect("Payload");
+    }
+
+    #[test]
+    fn caps_icon_cache_count_and_total_bytes_on_asar_amplification() {
+        let temp = TempDir::new().expect("Create temp");
+
+        // 1. Overlapping 4 MiB SVG slices pointing at a single 4 MiB buffer (20 * 4 MiB = 80 MiB).
+        let base_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\">";
+        let close_svg = b"</svg>";
+        let buf_len = 4 * 1024 * 1024;
+        let mut payload = vec![b' '; buf_len];
+        payload[..base_svg.len()].copy_from_slice(base_svg);
+
+        let mut overlapping_files = serde_json::Map::new();
+        for idx in 0..20_usize {
+            let end = buf_len - idx * 16;
+            let close_start = end - close_svg.len();
+            payload[close_start..end].copy_from_slice(close_svg);
+            overlapping_files.insert(
+                format!("icon-{idx}.svg"),
+                json!({ "size": end, "offset": "0" }),
+            );
+        }
+
+        let amp_asar = temp.path().join("amp.asar");
+        write_synthetic_asar(&amp_asar, &Value::Object(overlapping_files), &payload);
+        let amp_cache = temp.path().join("amp-cache");
+        let amp_res = inspect_asar(&amp_asar, &amp_cache, &CancelToken::new())
+            .expect("Inspect overlapping asar");
+        let written_bytes: u64 = fs::read_dir(&amp_cache)
+            .expect("Read amp cache")
+            .filter_map(Result::ok)
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        assert!(
+            written_bytes <= MAX_CACHED_ICON_BYTES_PER_INSPECTION,
+            "Written icon bytes {written_bytes} exceeded cap"
+        );
+        assert!(amp_res.icons.len() < 20);
+
+        // 2. More than MAX_CACHED_ICONS_PER_INSPECTION distinct valid SVGs must stop at cap.
+        let mut many_payload = Vec::new();
+        let mut many_files = serde_json::Map::new();
+        for idx in 0..(MAX_CACHED_ICONS_PER_INSPECTION + 30) {
+            let svg = format!("<svg id=\"{idx}\"/>");
+            let offset = many_payload.len();
+            many_payload.extend_from_slice(svg.as_bytes());
+            many_files.insert(
+                format!("i-{idx}.svg"),
+                json!({ "size": svg.len(), "offset": offset.to_string() }),
+            );
+        }
+
+        let many_asar = temp.path().join("many.asar");
+        write_synthetic_asar(&many_asar, &Value::Object(many_files), &many_payload);
+        let many_cache = temp.path().join("many-cache");
+        let many_res = inspect_asar(&many_asar, &many_cache, &CancelToken::new())
+            .expect("Inspect many-icon asar");
+        assert!(many_res.icons.len() <= MAX_CACHED_ICONS_PER_INSPECTION);
     }
 }
