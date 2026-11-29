@@ -16,6 +16,7 @@ use crate::core::desktop_entry::is_valid_mime_type;
 use crate::core::heuristics::{
     PackageHints, default_cli_slug, derive_cli_slug, derive_display_name, select_best_desktop_entry,
 };
+use crate::core::preferences::format_display_path;
 use crate::core::safety::sanitize_archive_relpath;
 use crate::core::types::{AppId, AppManifest, ManifestPackageKind};
 use crate::extract::CancelToken;
@@ -273,6 +274,10 @@ pub fn inspect_installed_app_for_edit(
         icon_candidates: discovered.icon_candidates,
         initial_preset,
         saved_executable_missing: discovered.saved_executable_missing,
+        cli_bin_dir_display: format_display_path(
+            &paths.cli_bin_dir,
+            LooseleafPaths::home_dir().as_deref(),
+        ),
     };
 
     cleanup_guard.disarm();

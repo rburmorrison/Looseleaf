@@ -19,6 +19,7 @@ use looseleaf::app_service::edit::{
 };
 use looseleaf::app_service::inspect::{
     StagedInspection, inspect_package, inspect_package_for_update,
+    inspect_package_for_update_with_defaults, inspect_package_with_defaults,
 };
 use looseleaf::app_service::install::{InstallOutcome, execute_install};
 use looseleaf::app_service::launch::launch_installed_app;
@@ -27,6 +28,9 @@ use looseleaf::app_service::uninstall::{
 };
 use looseleaf::core::apparmor::{AppArmorAbi, AppArmorTargetResolution};
 use looseleaf::core::cli_wrapper::parse_wrapper_owner;
+use looseleaf::core::preferences::{
+    AppImageInstallMode, ArchiveSourceHandling, InstallDefaults, PackageSourceHandling,
+};
 use looseleaf::core::types::{
     AppId, AppManifest, CliTargetState, DesktopConfig, LaunchConfig, ManifestPackageKind,
 };
@@ -1955,4 +1959,79 @@ fn edit_rolls_back_cleanly_on_cli_conflict_and_recovers_missing_executable_and_p
             .as_deref(),
         Some("Preserved across updates")
     );
+}
+
+#[test]
+fn inspect_respects_user_install_defaults_while_preserving_update_customizations() {
+    let env = TestEnv::new();
+    let defaults = InstallDefaults {
+        package_source_handling: PackageSourceHandling::CopyKeepOriginal,
+        archive_source_handling: ArchiveSourceHandling::TrashOriginal,
+        appimage_mode: AppImageInstallMode::Unpacked,
+        expose_in_path: false,
+    };
+
+    // 1. Type 2 AppImage picks up Copy, Unpacked, and expose_in_path = false.
+    let appimage_path = env.root.join("Notes-1.0.AppImage");
+    let bundled_icon = build_fake_png(128, 128, 33);
+    create_notes_type2_appimage(&appimage_path, &bundled_icon);
+    let ai_staged =
+        inspect_package_with_defaults(&env.paths, &appimage_path, &defaults, &env.cancel, &|_| {})
+            .expect("Inspect AppImage with custom defaults");
+    let ai_form = InstallFormState::from_draft(&ai_staged.draft);
+    assert_eq!(ai_form.source_action, SourceFileAction::CopyKeepOriginal);
+    assert_eq!(ai_form.fields.appimage_mode, AppImagePayloadMode::Unpacked);
+    assert!(!ai_form.fields.cli_symlink_enabled);
+
+    // 2. Directory picks up Copy and expose_in_path = false.
+    let dir_path = env.root.join("ScriptApp");
+    create_script_dir(&dir_path, "script-app", "#!/bin/sh\nexit 0\n", None);
+    let dir_staged =
+        inspect_package_with_defaults(&env.paths, &dir_path, &defaults, &env.cancel, &|_| {})
+            .expect("Inspect directory with custom defaults");
+    let dir_form = InstallFormState::from_draft(&dir_staged.draft);
+    assert_eq!(dir_form.source_action, SourceFileAction::CopyKeepOriginal);
+    assert!(!dir_form.fields.cli_symlink_enabled);
+
+    // 3. Archive picks up TrashOriginal and expose_in_path = false.
+    let archive_path = env.root.join("ArchiveApp-1.0.tar.gz");
+    create_electron_tar_gz(&archive_path, "ArchiveApp-1.0", 9);
+    let arc_staged =
+        inspect_package_with_defaults(&env.paths, &archive_path, &defaults, &env.cancel, &|_| {})
+            .expect("Inspect archive with custom defaults");
+    let arc_form = InstallFormState::from_draft(&arc_staged.draft);
+    assert_eq!(arc_form.source_action, SourceFileAction::TrashOriginal);
+    assert!(!arc_form.fields.cli_symlink_enabled);
+
+    // 4. Updating an existing single-file AppImage with CLI enabled preserves those customizations
+    //    even when global InstallDefaults prefer Unpacked + expose_in_path = false.
+    let installed_ai = env
+        .install_with(&appimage_path, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+            f.fields.appimage_mode = AppImagePayloadMode::SingleFile;
+            f.fields.cli_symlink_enabled = true;
+            f.set_cli_symlink_name("notes-custom".to_owned());
+        })
+        .expect("Install single-file AppImage");
+
+    let update_staged = inspect_package_for_update_with_defaults(
+        &env.paths,
+        &appimage_path,
+        &installed_ai.app_id,
+        &defaults,
+        &env.cancel,
+        &|_| {},
+    )
+    .expect("Inspect update with custom defaults");
+    let update_form = InstallFormState::from_draft(&update_staged.draft);
+    assert_eq!(
+        update_form.source_action,
+        SourceFileAction::CopyKeepOriginal
+    );
+    assert_eq!(
+        update_form.fields.appimage_mode,
+        AppImagePayloadMode::SingleFile
+    );
+    assert!(update_form.fields.cli_symlink_enabled);
+    assert_eq!(update_form.fields.cli_symlink_name, "notes-custom");
 }

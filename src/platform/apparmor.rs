@@ -103,6 +103,22 @@ fn run_pkexec_helper(action: &str, args: &[&OsStr]) -> Result<(), LooseleafError
     interpret_pkexec_output(&output, action)
 }
 
+/// Returns a concise status string describing the `looseleaf-apparmor-helper` binary availability.
+#[must_use]
+pub fn apparmor_helper_status() -> &'static str {
+    if looseleaf_apparmor_helper::verify_root_owned_executable(Path::new(SYSTEM_HELPER_BIN_PATH))
+        .is_ok()
+    {
+        return "System helper installed";
+    }
+
+    if cfg!(debug_assertions) && resolve_helper_binary_path().is_ok() {
+        return "Debug helper available";
+    }
+
+    "Not installed"
+}
+
 fn resolve_helper_binary_path() -> Result<PathBuf, LooseleafError> {
     let sibling = std::env::current_exe()
         .ok()

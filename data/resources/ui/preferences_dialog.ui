@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk" version="4.14"/>
+  <requires lib="Adw" version="1.7"/>
+
+  <template class="LooseleafPreferencesDialog" parent="AdwPreferencesDialog">
+    <property name="title">Preferences</property>
+    <property name="search-enabled">false</property>
+
+    <child>
+      <object class="AdwPreferencesPage">
+        <property name="title">Preferences</property>
+        <property name="icon-name">preferences-system-symbolic</property>
+
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title">Appearance</property>
+
+            <child>
+              <object class="AdwComboRow" id="color_scheme_row">
+                <property name="title">Color Scheme</property>
+                <property name="subtitle">Choose whether Looseleaf follows the system theme</property>
+                <property name="model">
+                  <object class="GtkStringList">
+                    <items>
+                      <item>Follow System</item>
+                      <item>Light</item>
+                      <item>Dark</item>
+                    </items>
+                  </object>
+                </property>
+              </object>
+            </child>
+          </object>
+        </child>
+
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title">Install Defaults</property>
+            <property name="description">Pre-selected options when installing new applications. You can still override them per install.</property>
+
+            <child>
+              <object class="AdwComboRow" id="package_source_row">
+                <property name="title">AppImages, Folders, and Binaries</property>
+                <property name="subtitle">Default action for the original source item</property>
+                <property name="model">
+                  <object class="GtkStringList">
+                    <items>
+                      <item>Move to Managed Folder</item>
+                      <item>Copy (Keep Original)</item>
+                    </items>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <child>
+              <object class="AdwComboRow" id="archive_source_row">
+                <property name="title">Archives</property>
+                <property name="subtitle">Default action for the original archive file</property>
+                <property name="model">
+                  <object class="GtkStringList">
+                    <items>
+                      <item>Keep Original</item>
+                      <item>Move to Trash</item>
+                    </items>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <child>
+              <object class="AdwComboRow" id="appimage_mode_row">
+                <property name="title">AppImage Format</property>
+                <property name="subtitle">Keep as a single file or extract payload to avoid FUSE</property>
+                <property name="model">
+                  <object class="GtkStringList">
+                    <items>
+                      <item>Single File</item>
+                      <item>Install Unpacked</item>
+                    </items>
+                  </object>
+                </property>
+              </object>
+            </child>
+
+            <child>
+              <object class="AdwSwitchRow" id="expose_in_path_row">
+                <property name="title">Expose in PATH</property>
+                <property name="subtitle">Create a command symlink in the CLI bin folder by default</property>
+              </object>
+            </child>
+          </object>
+        </child>
+
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title">Storage</property>
+            <property name="description">Switching a folder reloads Looseleaf from the new location without moving existing files.</property>
+
+            <child>
+              <object class="AdwActionRow" id="data_dir_row">
+                <property name="title">Looseleaf Data Folder</property>
+                <property name="use-markup">false</property>
+                <property name="subtitle-selectable">true</property>
+
+                <child type="suffix">
+                  <object class="GtkButton" id="data_dir_open_button">
+                    <property name="icon-name">folder-open-symbolic</property>
+                    <property name="tooltip-text">Open Folder</property>
+                    <property name="valign">center</property>
+                    <style>
+                      <class name="flat"/>
+                    </style>
+                  </object>
+                </child>
+
+                <child type="suffix">
+                  <object class="GtkButton" id="data_dir_reset_button">
+                    <property name="icon-name">edit-undo-symbolic</property>
+                    <property name="tooltip-text">Reset to Default</property>
+                    <property name="valign">center</property>
+                    <style>
+                      <class name="flat"/>
+                    </style>
+                  </object>
+                </child>
+
+                <child type="suffix">
+                  <object class="GtkButton" id="data_dir_choose_button">
+                    <property name="label">Choose…</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
+              </object>
+            </child>
+
+            <child>
+              <object class="AdwActionRow" id="cli_bin_dir_row">
+                <property name="title">CLI Bin Folder</property>
+                <property name="use-markup">false</property>
+                <property name="subtitle-selectable">true</property>
+
+                <child type="suffix">
+                  <object class="GtkButton" id="cli_bin_dir_open_button">
+                    <property name="icon-name">folder-open-symbolic</property>
+                    <property name="tooltip-text">Open Folder</property>
+                    <property name="valign">center</property>
+                    <style>
+                      <class name="flat"/>
+                    </style>
+                  </object>
+                </child>
+
+                <child type="suffix">
+                  <object class="GtkButton" id="cli_bin_dir_reset_button">
+                    <property name="icon-name">edit-undo-symbolic</property>
+                    <property name="tooltip-text">Reset to Default</property>
+                    <property name="valign">center</property>
+                    <style>
+                      <class name="flat"/>
+                    </style>
+                  </object>
+                </child>
+
+                <child type="suffix">
+                  <object class="GtkButton" id="cli_bin_dir_choose_button">
+                    <property name="label">Choose…</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+  </template>
+</interface>

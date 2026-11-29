@@ -2,7 +2,9 @@ use gtk4::{gdk, gio, glib, prelude::*};
 use libadwaita as adw;
 
 use crate::app_info::{APP_ID, ICON_THEME_RESOURCE_PATH, STYLE_RESOURCE_PATH};
+use crate::core::preferences::ColorSchemePreference;
 use crate::platform::paths::LooseleafPaths;
+use crate::platform::preferences::load_preferences_or_default;
 use crate::platform::store::sweep_stale_staging;
 use crate::ui::LooseleafWindow;
 
@@ -16,11 +18,14 @@ pub fn run_application() -> glib::ExitCode {
 
     register_application_actions(&application);
     application.set_accels_for_action("app.quit", &["<Control>q"]);
+    application.set_accels_for_action("app.preferences", &["<Control>comma"]);
     application.connect_startup(|_| {
         register_application_icon_theme();
         gtk4::Window::set_default_icon_name(APP_ID);
         load_application_css();
-        if let Ok(paths) = LooseleafPaths::from_xdg() {
+        let (prefs, _) = load_preferences_or_default();
+        apply_color_scheme(prefs.color_scheme);
+        if let Ok(paths) = LooseleafPaths::from_xdg_with_preferences(&prefs) {
             sweep_stale_staging(&paths);
         }
     });
@@ -30,6 +35,16 @@ pub fn run_application() -> glib::ExitCode {
     application.run()
 }
 
+/// Applies the configured color scheme to Libadwaita's global [`adw::StyleManager`].
+pub(super) fn apply_color_scheme(scheme: ColorSchemePreference) {
+    let adw_scheme = match scheme {
+        ColorSchemePreference::FollowSystem => adw::ColorScheme::Default,
+        ColorSchemePreference::Light => adw::ColorScheme::ForceLight,
+        ColorSchemePreference::Dark => adw::ColorScheme::ForceDark,
+    };
+    adw::StyleManager::default().set_color_scheme(adw_scheme);
+}
+
 fn register_application_actions(application: &adw::Application) {
     let quit = gio::ActionEntry::builder("quit")
         .activate(|app: &adw::Application, _, _| {
@@ -37,12 +52,20 @@ fn register_application_actions(application: &adw::Application) {
         })
         .build();
 
-    // Keep primary menu items active while Preferences and About are unimplemented.
     let preferences = gio::ActionEntry::builder("preferences")
-        .activate(|_, _, _| {})
+        .activate(|app: &adw::Application, _, _| {
+            let window = ensure_main_window(app);
+            window.present();
+            window.present_preferences_dialog();
+        })
         .build();
+
     let about = gio::ActionEntry::builder("about")
-        .activate(|_, _, _| {})
+        .activate(|app: &adw::Application, _, _| {
+            let window = ensure_main_window(app);
+            window.present();
+            window.present_about_dialog();
+        })
         .build();
 
     application.add_action_entries([quit, preferences, about]);

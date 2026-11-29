@@ -656,6 +656,10 @@ impl LooseleafInstallDialog {
         }
         imp.wm_class_row.set_text(&state.fields.startup_wm_class);
         imp.terminal_row.set_active(state.fields.run_in_terminal);
+        imp.cli_symlink_row.set_subtitle(&format!(
+            "Create a command symlink in {}",
+            state.cli_bin_dir_display
+        ));
         imp.cli_symlink_row
             .set_enable_expansion(state.fields.cli_symlink_enabled);
         imp.cli_command_row.set_text(&state.fields.cli_symlink_name);

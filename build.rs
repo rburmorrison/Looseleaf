@@ -8,6 +8,7 @@ fn main() {
         manifest_path,
         "data/resources/ui/window.ui",
         "data/resources/ui/install_dialog.ui",
+        "data/resources/ui/preferences_dialog.ui",
         "data/resources/style.css",
         "data/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg",
         "data/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg",

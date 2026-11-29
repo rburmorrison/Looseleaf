@@ -9,6 +9,7 @@ use crate::core::heuristics::{
     default_cli_slug, derive_cli_slug, derive_display_name, derive_package_metadata,
     path_display_name, rank_executable_candidates, rank_icon_candidates, select_best_desktop_entry,
 };
+use crate::core::preferences::{InstallDefaults, format_display_path};
 use crate::core::safety::sanitize_archive_relpath;
 use crate::core::types::{
     AppId, AppManifest, ElectronPackageMetadata, EmbeddedDesktopMetadata, ManifestPackageKind,
@@ -32,8 +33,8 @@ use crate::platform::store::{create_staging_dir, load_all_manifests};
 use crate::ui::install_model::{
     AppImagePayloadMode, EXISTING_ICON_ID, EnvironmentVariableEntry, ExecutableCandidate,
     ExistingAppArmorDiskProfile, ExistingAppMatch, FALLBACK_ICON_ID, IconCandidate, IconSource,
-    InstallFormPreset, InstallInspectionDraft, InstallPackageKind, UpdateTargetOrigin,
-    format_launch_arguments,
+    InstallFormPreset, InstallInspectionDraft, InstallPackageKind, SourceFileAction,
+    UpdateTargetOrigin, format_launch_arguments,
 };
 
 /// Completed inspection result holding the UI draft and ephemeral staging directory.
@@ -102,7 +103,29 @@ pub fn inspect_package(
     cancel: &CancelToken,
     on_progress: &dyn Fn(&str),
 ) -> Result<StagedInspection, LooseleafError> {
-    inspect_package_internal(paths, source_path, None, cancel, on_progress)
+    inspect_package_with_defaults(
+        paths,
+        source_path,
+        &InstallDefaults::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+/// Passively inspects `source_path` using `defaults` for initial form selections.
+///
+/// # Errors
+///
+/// Returns [`LooseleafError`] if `source_path` cannot be opened, is unsupported or unsafe,
+/// or inspection is cancelled.
+pub fn inspect_package_with_defaults(
+    paths: &LooseleafPaths,
+    source_path: &Path,
+    defaults: &InstallDefaults,
+    cancel: &CancelToken,
+    on_progress: &dyn Fn(&str),
+) -> Result<StagedInspection, LooseleafError> {
+    inspect_package_internal(paths, source_path, None, defaults, cancel, on_progress)
 }
 
 /// Passively inspects `source_path` and locks the resulting draft to update `target_app_id`.
@@ -118,13 +141,45 @@ pub fn inspect_package_for_update(
     cancel: &CancelToken,
     on_progress: &dyn Fn(&str),
 ) -> Result<StagedInspection, LooseleafError> {
-    inspect_package_internal(paths, source_path, Some(target_app_id), cancel, on_progress)
+    inspect_package_for_update_with_defaults(
+        paths,
+        source_path,
+        target_app_id,
+        &InstallDefaults::default(),
+        cancel,
+        on_progress,
+    )
+}
+
+/// Passively inspects `source_path` using `defaults` and locks the draft to update `target_app_id`.
+///
+/// # Errors
+///
+/// Returns [`LooseleafError`] if `target_app_id` is not installed, `source_path` cannot be
+/// opened or is unsupported or unsafe, or inspection is cancelled.
+pub fn inspect_package_for_update_with_defaults(
+    paths: &LooseleafPaths,
+    source_path: &Path,
+    target_app_id: &str,
+    defaults: &InstallDefaults,
+    cancel: &CancelToken,
+    on_progress: &dyn Fn(&str),
+) -> Result<StagedInspection, LooseleafError> {
+    inspect_package_internal(
+        paths,
+        source_path,
+        Some(target_app_id),
+        defaults,
+        cancel,
+        on_progress,
+    )
 }
 
 fn inspect_package_internal(
     paths: &LooseleafPaths,
     source_path: &Path,
     explicit_target_app_id: Option<&str>,
+    defaults: &InstallDefaults,
     cancel: &CancelToken,
     on_progress: &dyn Fn(&str),
 ) -> Result<StagedInspection, LooseleafError> {
@@ -174,6 +229,7 @@ fn inspect_package_internal(
         discovered,
         best_desktop.as_ref(),
         &derived_meta,
+        defaults,
     );
 
     draft.existing_app_ids = installed_manifests
@@ -234,6 +290,7 @@ fn build_initial_inspection_draft(
     discovered: DiscoveredPackage,
     best_desktop: Option<&EmbeddedDesktopMetadata>,
     derived_meta: &crate::core::heuristics::DerivedPackageMetadata,
+    defaults: &InstallDefaults,
 ) -> InstallInspectionDraft {
     let derived_slug = derive_cli_slug(&derived_meta.name);
     let hints = PackageHints {
@@ -276,6 +333,15 @@ fn build_initial_inspection_draft(
     let (icon_candidates, selected_icon_id) = build_icon_candidates(&discovered.raw_icons, &hints);
     let detected_chromium_sandbox = discovered.chrome_sandbox_relpath.is_some();
     let filtered_mime = filter_discovered_mime_types(&derived_meta.mime_types);
+    let default_source_action =
+        SourceFileAction::from_install_defaults(discovered.package_kind, defaults);
+    let default_appimage_mode = if discovered.supports_unpacked_mode {
+        AppImagePayloadMode::from_preference(defaults.appimage_mode)
+    } else {
+        AppImagePayloadMode::SingleFile
+    };
+    let cli_bin_dir_display =
+        format_display_path(&paths.cli_bin_dir, LooseleafPaths::home_dir().as_deref());
 
     InstallInspectionDraft {
         source_path: source_path.to_path_buf(),
@@ -292,14 +358,14 @@ fn build_initial_inspection_draft(
             comment: derived_meta.comment.clone(),
             selected_icon_id,
             selected_executable,
-            appimage_mode: AppImagePayloadMode::SingleFile,
+            appimage_mode: default_appimage_mode,
             launch_arguments_text: String::new(),
             environment_variables: Vec::new(),
             categories_text: derived_meta.categories.clone(),
             startup_wm_class: derived_meta.startup_wm_class.clone(),
             mime_types_text: filtered_mime.accepted.join("; "),
             run_in_terminal: derived_meta.run_in_terminal,
-            cli_symlink_enabled: true,
+            cli_symlink_enabled: defaults.expose_in_path,
             cli_symlink_name: default_cli_slug(&derived_meta.name),
             install_apparmor_profile: false,
             notice_message,
@@ -315,6 +381,8 @@ fn build_initial_inspection_draft(
         chrome_sandbox_relpath: discovered.chrome_sandbox_relpath,
         sandbox_sibling_elf_relpath: discovered.sandbox_sibling_elf_relpath,
         existing_apparmor_profile: None,
+        default_source_action,
+        cli_bin_dir_display,
     }
 }
 

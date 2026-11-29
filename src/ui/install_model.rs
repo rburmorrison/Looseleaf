@@ -8,8 +8,11 @@ use crate::core::apparmor::{
 };
 pub use crate::core::cli_wrapper::is_valid_cli_command;
 use crate::core::desktop_entry::is_valid_mime_type;
-pub use crate::core::heuristics::{
-    default_cli_slug, derive_cli_slug, derive_display_name, path_display_name,
+#[cfg(test)]
+use crate::core::heuristics::derive_display_name;
+use crate::core::heuristics::{default_cli_slug, derive_cli_slug};
+use crate::core::preferences::{
+    AppImageInstallMode, ArchiveSourceHandling, InstallDefaults, PackageSourceHandling,
 };
 use crate::core::types::{AppId, ManifestPackageKind};
 use crate::core::update_match::allocate_unique_app_id;
@@ -146,6 +149,26 @@ impl SourceFileAction {
             "keep" => Some(Self::KeepOriginal),
             "trash" => Some(Self::TrashOriginal),
             _ => None,
+        }
+    }
+
+    /// Resolves the pre-selected source action for `package_kind` from user [`InstallDefaults`].
+    #[must_use]
+    pub const fn from_install_defaults(
+        package_kind: InstallPackageKind,
+        defaults: &InstallDefaults,
+    ) -> Self {
+        match package_kind {
+            InstallPackageKind::Archive => match defaults.archive_source_handling {
+                ArchiveSourceHandling::KeepOriginal => Self::KeepOriginal,
+                ArchiveSourceHandling::TrashOriginal => Self::TrashOriginal,
+            },
+            InstallPackageKind::AppImage
+            | InstallPackageKind::Directory
+            | InstallPackageKind::StandaloneBinary => match defaults.package_source_handling {
+                PackageSourceHandling::MoveToManaged => Self::MoveToManaged,
+                PackageSourceHandling::CopyKeepOriginal => Self::CopyKeepOriginal,
+            },
         }
     }
 }
@@ -343,6 +366,8 @@ pub struct EditInspectionDraft {
     pub initial_preset: InstallFormPreset,
     /// Whether the previously saved executable could not be found on disk.
     pub saved_executable_missing: bool,
+    /// Formatted CLI bin folder displayed in the "Expose in PATH" subtitle.
+    pub cli_bin_dir_display: String,
 }
 
 /// Inspection snapshot used to initialize or refresh `LooseleafInstallDialog`.
@@ -388,6 +413,10 @@ pub struct InstallInspectionDraft {
     pub sandbox_sibling_elf_relpath: Option<String>,
     /// On-disk `AppArmor` profile status for a matched existing app, if any.
     pub existing_apparmor_profile: Option<ExistingAppArmorDiskProfile>,
+    /// Pre-selected source handling action derived from user preferences.
+    pub default_source_action: SourceFileAction,
+    /// Formatted CLI bin folder displayed in the "Expose in PATH" subtitle.
+    pub cli_bin_dir_display: String,
 }
 
 /// Whether an `AppImage` is kept as a single file or unpacked into `payload/`.
@@ -400,6 +429,15 @@ pub enum AppImagePayloadMode {
 }
 
 impl AppImagePayloadMode {
+    /// Converts a persisted [`AppImageInstallMode`] preference into [`AppImagePayloadMode`].
+    #[must_use]
+    pub const fn from_preference(mode: AppImageInstallMode) -> Self {
+        match mode {
+            AppImageInstallMode::SingleFile => Self::SingleFile,
+            AppImageInstallMode::Unpacked => Self::Unpacked,
+        }
+    }
+
     /// Reports whether this mode extracts the `AppImage` payload.
     #[must_use]
     pub const fn is_unpacked(self) -> bool {
@@ -483,6 +521,8 @@ pub struct InstallFormState {
     pub sandbox_sibling_elf_relpath: Option<String>,
     /// On-disk `AppArmor` profile status for `existing_match`, if any.
     pub existing_apparmor_profile: Option<ExistingAppArmorDiskProfile>,
+    /// Formatted CLI bin folder displayed in the "Expose in PATH" subtitle.
+    pub cli_bin_dir_display: String,
     /// Current editable form fields.
     pub fields: InstallFormPreset,
 }
@@ -533,7 +573,7 @@ impl InstallFormState {
             target_mode,
             executable_candidates: draft.executable_candidates.clone(),
             icon_candidates: draft.icon_candidates.clone(),
-            source_action: draft.package_kind.default_source_action(),
+            source_action: draft.default_source_action,
             blocked_mime_types: draft.blocked_mime_types.clone(),
             cli_conflict_message: None,
             cli_command_origin,
@@ -545,6 +585,7 @@ impl InstallFormState {
             chrome_sandbox_relpath: draft.chrome_sandbox_relpath.clone(),
             sandbox_sibling_elf_relpath: draft.sandbox_sibling_elf_relpath.clone(),
             existing_apparmor_profile: draft.existing_apparmor_profile.clone(),
+            cli_bin_dir_display: draft.cli_bin_dir_display.clone(),
             fields,
         }
     }
@@ -595,6 +636,7 @@ impl InstallFormState {
             chrome_sandbox_relpath: None,
             sandbox_sibling_elf_relpath: None,
             existing_apparmor_profile: None,
+            cli_bin_dir_display: draft.cli_bin_dir_display.clone(),
             fields,
         };
 
@@ -1570,6 +1612,8 @@ mod tests {
             chrome_sandbox_relpath: None,
             sandbox_sibling_elf_relpath: None,
             existing_apparmor_profile: None,
+            default_source_action: package_kind.default_source_action(),
+            cli_bin_dir_display: "~/.local/bin".to_owned(),
         }
     }
 
@@ -1938,6 +1982,7 @@ mod tests {
                 notice_message: None,
             },
             saved_executable_missing: false,
+            cli_bin_dir_display: "~/.local/bin".to_owned(),
         }
     }
 

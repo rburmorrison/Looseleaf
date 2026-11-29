@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -12,26 +12,33 @@ use crate::app_service::apparmor::{
     inspect_installed_app_apparmor, remove_apparmor_profile_for_installed_app,
 };
 use crate::app_service::edit::{execute_edit, inspect_installed_app_for_edit};
-use crate::app_service::inspect::{inspect_package, inspect_package_for_update};
+use crate::app_service::inspect::{
+    inspect_package_for_update_with_defaults, inspect_package_with_defaults,
+};
 use crate::app_service::install::execute_install;
 use crate::app_service::launch::{LaunchOutcome, launch_installed_app};
 use crate::app_service::uninstall::{UninstallPlan, build_uninstall_plan, execute_uninstall};
 use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::core::heuristics::path_display_name;
+use crate::core::preferences::{InstallDefaults, UserPreferences, format_display_path};
 use crate::core::types::{AppId, AppManifest};
 use crate::extract::CancelToken;
 use crate::platform::cli::ensure_cli_target_available;
 use crate::platform::desktop::resolve_managed_icon_path;
 use crate::platform::fs_ops::remove_any_path;
 use crate::platform::paths::LooseleafPaths;
+use crate::platform::preferences::{load_preferences_or_default, save_preferences};
 use crate::platform::store::load_all_manifests;
+use crate::ui::about_dialog;
+use crate::ui::application::apply_color_scheme;
 use crate::ui::install_model::{
     DialogSubmitRequest, EditAppRequest, InstallDialogStage, InstallRequest, format_byte_size,
     manifest_package_kind_label,
 };
+use crate::ui::preferences_dialog::StorageUsageCounts;
 use crate::ui::{
-    LibraryViewState, LooseleafInstallDialog, WorkerEvent, build_file_filter,
-    connect_apparmor_preview_buttons, on_clicked, present_launch_failure_dialog,
+    LibraryViewState, LooseleafInstallDialog, LooseleafPreferencesDialog, WorkerEvent,
+    build_file_filter, connect_apparmor_preview_buttons, on_clicked, present_launch_failure_dialog,
     set_image_from_path_or_fallback, show_toast, spawn_oneshot, spawn_worker,
     update_apparmor_preview_label,
 };
@@ -72,6 +79,7 @@ mod imp {
     use gtk4::{glib, prelude::*, subclass::prelude::*};
     use libadwaita as adw;
 
+    use crate::core::preferences::UserPreferences;
     use crate::core::types::AppManifest;
     use crate::ui::LibraryViewState;
 
@@ -148,6 +156,7 @@ mod imp {
         pub inspector_apparmor_remove_button: TemplateChild<gtk4::Button>,
 
         pub manifests: RefCell<Vec<AppManifest>>,
+        pub preferences: RefCell<UserPreferences>,
         pub selected_app_id: RefCell<Option<String>>,
         pub uninstalling_app_id: RefCell<Option<String>>,
         pub apparmor_busy: Cell<bool>,
@@ -179,6 +188,7 @@ mod imp {
                 .build();
 
             let window = self.obj();
+            window.load_initial_preferences();
             window.register_install_actions();
             window.connect_library_signals();
             window.setup_drop_target();
@@ -229,9 +239,93 @@ impl LooseleafWindow {
         show_toast(&self.imp().toast_overlay, title);
     }
 
+    /// Presents the Preferences dialog backed by `$XDG_CONFIG_HOME/looseleaf/config.toml`.
+    pub fn present_preferences_dialog(&self) {
+        let initial_preferences = self.imp().preferences.borrow().clone();
+        let dialog = LooseleafPreferencesDialog::new(
+            initial_preferences,
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[upgrade_or]
+                Err("Main window is no longer available.".to_owned()),
+                move |updated| window.apply_updated_preferences(updated)
+            ),
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[upgrade_or]
+                StorageUsageCounts {
+                    installed_app_count: 0,
+                    cli_command_count: 0,
+                },
+                move || window.current_storage_usage_counts()
+            ),
+        );
+        dialog.present(Some(self));
+    }
+
+    /// Presents the About Looseleaf dialog with version, license, and debug information.
+    pub fn present_about_dialog(&self) {
+        let resolved = self.resolved_paths().ok();
+        let installed_app_count = self.imp().manifests.borrow().len();
+        about_dialog::present_about_dialog(self, resolved.as_ref(), installed_app_count);
+    }
+
+    fn load_initial_preferences(&self) {
+        let (prefs, warning) = load_preferences_or_default();
+        apply_color_scheme(prefs.color_scheme);
+        *self.imp().preferences.borrow_mut() = prefs;
+        if let Some(message) = warning {
+            self.show_toast(&message);
+        }
+    }
+
+    fn resolved_paths(&self) -> Result<LooseleafPaths, LooseleafError> {
+        LooseleafPaths::from_xdg_with_preferences(&self.imp().preferences.borrow())
+    }
+
+    fn current_storage_usage_counts(&self) -> StorageUsageCounts {
+        let manifests = self.imp().manifests.borrow();
+        let cli_command_count = manifests
+            .iter()
+            .filter(|manifest| {
+                manifest
+                    .desktop
+                    .cli_symlink_name
+                    .as_deref()
+                    .is_some_and(|cmd| !cmd.is_empty())
+            })
+            .count();
+
+        StorageUsageCounts {
+            installed_app_count: manifests.len(),
+            cli_command_count,
+        }
+    }
+
+    fn apply_updated_preferences(&self, updated: &UserPreferences) -> Result<(), String> {
+        let previous = self.imp().preferences.borrow().clone();
+        save_preferences(updated).map_err(|err| err.to_string())?;
+        *self.imp().preferences.borrow_mut() = updated.clone();
+        apply_color_scheme(updated.color_scheme);
+
+        let data_dir_changed = previous.storage.data_dir != updated.storage.data_dir;
+        let cli_dir_changed = previous.storage.cli_bin_dir != updated.storage.cli_bin_dir;
+
+        if data_dir_changed {
+            self.close_inspector();
+            self.reload_library();
+        } else if cli_dir_changed {
+            self.reload_library();
+        }
+
+        Ok(())
+    }
+
     /// Reloads installed application manifests from disk and refreshes the library and inspector.
     pub fn reload_library(&self) {
-        let Ok(paths) = LooseleafPaths::from_xdg() else {
+        let Ok(paths) = self.resolved_paths() else {
             self.imp().manifests.borrow_mut().clear();
             self.apply_view_state(LibraryViewState::Empty);
             self.close_inspector();
@@ -274,7 +368,7 @@ impl LooseleafWindow {
     fn selected_app_context(&self) -> Option<(LooseleafPaths, AppManifest)> {
         let selected_id = self.imp().selected_app_id.borrow().clone()?;
         let manifest = self.find_manifest(&selected_id)?;
-        let paths = LooseleafPaths::from_xdg().ok()?;
+        let paths = self.resolved_paths().ok()?;
         Some((paths, manifest))
     }
 
@@ -285,7 +379,7 @@ impl LooseleafWindow {
             #[weak(rename_to = window)]
             self,
             move |_| {
-                if let Ok(paths) = LooseleafPaths::from_xdg() {
+                if let Ok(paths) = window.resolved_paths() {
                     window.rebuild_library_rows(&paths);
                 }
             }
@@ -414,7 +508,7 @@ impl LooseleafWindow {
     }
 
     fn select_app(&self, app_id: &str) {
-        let Ok(paths) = LooseleafPaths::from_xdg() else {
+        let Ok(paths) = self.resolved_paths() else {
             return;
         };
 
@@ -687,7 +781,7 @@ impl LooseleafWindow {
                     }
                     Err(LooseleafError::Cancelled) => {
                         if let (Ok(reload_paths), Some(selected_id)) = (
-                            LooseleafPaths::from_xdg(),
+                            window.resolved_paths(),
                             window.imp().selected_app_id.borrow().clone(),
                         ) {
                             window.refresh_inspector_for_app(&reload_paths, &selected_id);
@@ -713,10 +807,9 @@ impl LooseleafWindow {
             imp.inspector_apparmor_apply_button.set_sensitive(false);
             imp.inspector_apparmor_remove_button.set_sensitive(false);
             self.sync_inspector_action_sensitivity();
-        } else if let (Ok(paths), Some(app_id)) = (
-            LooseleafPaths::from_xdg(),
-            imp.selected_app_id.borrow().clone(),
-        ) {
+        } else if let (Ok(paths), Some(app_id)) =
+            (self.resolved_paths(), imp.selected_app_id.borrow().clone())
+        {
             self.refresh_inspector_for_app(&paths, &app_id);
         } else {
             self.sync_inspector_action_sensitivity();
@@ -824,7 +917,7 @@ impl LooseleafWindow {
     ) {
         let source_label = path_display_name(&path);
 
-        let paths = match LooseleafPaths::from_xdg() {
+        let paths = match self.resolved_paths() {
             Ok(resolved) => resolved,
             Err(error) => {
                 let error_dialog =
@@ -834,6 +927,7 @@ impl LooseleafWindow {
             }
         };
 
+        let install_defaults = self.imp().preferences.borrow().install_defaults.clone();
         let dialog = LooseleafInstallDialog::new_inspecting(&source_label);
         let cancel_token = Rc::new(RefCell::new(CancelToken::new()));
         let active_session: Rc<RefCell<Option<ActiveInstallSession>>> = Rc::new(RefCell::new(None));
@@ -863,6 +957,7 @@ impl LooseleafWindow {
             &paths,
             path,
             explicit_update_app_id,
+            install_defaults,
             &cancel_token,
             &active_session,
         );
@@ -1163,6 +1258,7 @@ fn spawn_inspect_worker(
     paths: &LooseleafPaths,
     path: PathBuf,
     explicit_update_app_id: Option<String>,
+    install_defaults: InstallDefaults,
     cancel_token: &Rc<RefCell<CancelToken>>,
     active_session: &Rc<RefCell<Option<ActiveInstallSession>>>,
 ) {
@@ -1176,15 +1272,22 @@ fn spawn_inspect_worker(
         move |report| {
             let result = explicit_update_app_id.as_deref().map_or_else(
                 || {
-                    inspect_package(&worker_paths, &path, &worker_cancel, &|message| {
-                        report(message.to_owned());
-                    })
+                    inspect_package_with_defaults(
+                        &worker_paths,
+                        &path,
+                        &install_defaults,
+                        &worker_cancel,
+                        &|message| {
+                            report(message.to_owned());
+                        },
+                    )
                 },
                 |target_app_id| {
-                    inspect_package_for_update(
+                    inspect_package_for_update_with_defaults(
                         &worker_paths,
                         &path,
                         target_app_id,
+                        &install_defaults,
                         &worker_cancel,
                         &|message| {
                             report(message.to_owned());
@@ -1441,6 +1544,7 @@ fn build_uninstall_alert_dialog(plan: &UninstallPlan) -> adw::AlertDialog {
         .build();
 
     if !plan.artifacts.is_empty() {
+        let home_dir = LooseleafPaths::home_dir();
         let list_box = gtk4::ListBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
             .css_classes(["boxed-list"])
@@ -1448,7 +1552,7 @@ fn build_uninstall_alert_dialog(plan: &UninstallPlan) -> adw::AlertDialog {
         for artifact in &plan.artifacts {
             let row = adw::ActionRow::builder()
                 .title(artifact.kind.label())
-                .subtitle(display_path_with_tilde(&artifact.path))
+                .subtitle(format_display_path(&artifact.path, home_dir.as_deref()))
                 .use_markup(false)
                 .activatable(false)
                 .build();
@@ -1462,19 +1566,6 @@ fn build_uninstall_alert_dialog(plan: &UninstallPlan) -> adw::AlertDialog {
     dialog.set_default_response(Some("cancel"));
     dialog.set_close_response("cancel");
     dialog
-}
-
-fn display_path_with_tilde(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-        && let Ok(rel) = path.strip_prefix(Path::new(&home))
-    {
-        if rel.as_os_str().is_empty() {
-            return "~".to_owned();
-        }
-        return format!("~/{}", rel.display());
-    }
-    path.display().to_string()
 }
 
 fn format_app_meta(manifest: &AppManifest) -> String {

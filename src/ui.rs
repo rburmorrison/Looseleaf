@@ -1,6 +1,8 @@
+mod about_dialog;
 mod application;
 mod install_dialog;
 pub mod install_model;
+mod preferences_dialog;
 mod window;
 
 use std::path::Path;
@@ -13,6 +15,7 @@ use crate::app_service::launch::LaunchFailureReport;
 
 pub use application::run_application;
 pub use install_dialog::LooseleafInstallDialog;
+pub use preferences_dialog::LooseleafPreferencesDialog;
 pub use window::LooseleafWindow;
 
 pub(crate) enum WorkerEvent<P, R> {

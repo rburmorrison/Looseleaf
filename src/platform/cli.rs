@@ -7,6 +7,7 @@ use tempfile::Builder;
 
 use crate::LooseleafError;
 use crate::core::cli_wrapper::{is_valid_cli_command, parse_wrapper_owner, render_cli_wrapper};
+use crate::core::preferences::format_display_path;
 use crate::core::types::{AppId, CliTargetState, LaunchConfig};
 use crate::platform::fs_ops::{canonicalize_existing_prefix, write_file_atomic_with_mode};
 use crate::platform::paths::LooseleafPaths;
@@ -106,7 +107,11 @@ pub fn ensure_cli_target_available(
     command_name: &str,
 ) -> Result<(), LooseleafError> {
     if !is_valid_cli_command(command_name) {
-        return Err(cli_conflict_error(command_name, "invalid command name"));
+        return Err(cli_conflict_error(
+            &paths.cli_bin_dir,
+            command_name,
+            "invalid command name",
+        ));
     }
 
     match inspect_cli_target(paths, command_name) {
@@ -115,12 +120,15 @@ pub fn ensure_cli_target_available(
             Ok(())
         }
         CliTargetState::OwnedByApp { app_id: owner } => Err(cli_conflict_error(
+            &paths.cli_bin_dir,
             command_name,
             &format!("Looseleaf app “{owner}”"),
         )),
-        CliTargetState::OccupiedByForeign { description } => {
-            Err(cli_conflict_error(command_name, &description))
-        }
+        CliTargetState::OccupiedByForeign { description } => Err(cli_conflict_error(
+            &paths.cli_bin_dir,
+            command_name,
+            &description,
+        )),
     }
 }
 
@@ -198,9 +206,10 @@ fn extract_owner_from_apps_path(apps_dir: &Path, candidate: &Path) -> Option<Str
     Some(owner)
 }
 
-fn cli_conflict_error(command: &str, description: &str) -> LooseleafError {
+fn cli_conflict_error(cli_bin_dir: &Path, command: &str, description: &str) -> LooseleafError {
+    let display_dir = format_display_path(cli_bin_dir, LooseleafPaths::home_dir().as_deref());
     LooseleafError::Message(format!(
-        "cannot expose “{command}” in ~/.local/bin because a {description} already exists there"
+        "cannot expose “{command}” in {display_dir} because a {description} already exists there"
     ))
 }
 
