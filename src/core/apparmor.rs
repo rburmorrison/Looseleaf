@@ -6,7 +6,7 @@ pub use looseleaf_apparmor_helper::{
 };
 
 use crate::core::heuristics::{
-    DiscoveredExecutableKind, RawExecutableCandidate, is_helper_binary_name, path_display_name,
+    DiscoveredExecutableKind, RawExecutableCandidate, is_candidate_app_binary, path_display_name,
 };
 use crate::core::types::AppId;
 
@@ -137,11 +137,7 @@ pub fn find_sandbox_sibling_elf(
         })
         .filter(|candidate| {
             let file_name = path_display_name(Path::new(&candidate.relative_path));
-            let lower = file_name.to_ascii_lowercase();
-            let is_so = Path::new(&lower)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("so"));
-            !is_helper_binary_name(&file_name) && !is_so && !lower.contains(".so.")
+            is_candidate_app_binary(&file_name)
         })
         .map(|candidate| candidate.relative_path.as_str())
         .collect();

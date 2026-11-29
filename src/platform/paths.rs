@@ -2,6 +2,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use crate::LooseleafError;
+use crate::core::types::AppId;
 
 /// Resolved XDG and user directories managed by Looseleaf.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,5 +59,17 @@ impl LooseleafPaths {
             applications_dir: data_home.join("applications"),
             cli_bin_dir,
         }
+    }
+
+    pub(crate) fn app_dir(&self, app_id: &AppId) -> PathBuf {
+        self.apps_dir.join(app_id.as_str())
+    }
+
+    pub(crate) fn desktop_file_name(app_id: &AppId) -> String {
+        format!("looseleaf-{app_id}.desktop")
+    }
+
+    pub(crate) fn desktop_entry_path(&self, app_id: &AppId) -> PathBuf {
+        self.applications_dir.join(Self::desktop_file_name(app_id))
     }
 }

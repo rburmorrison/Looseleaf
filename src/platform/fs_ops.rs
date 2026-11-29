@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use gtk4::{gio, prelude::*};
 use tempfile::{Builder, NamedTempFile};
@@ -20,13 +20,52 @@ pub fn write_file_atomic(
     final_path: &Path,
     contents: impl AsRef<[u8]>,
 ) -> Result<(), LooseleafError> {
+    write_file_atomic_with_mode(final_path, contents, 0o600)
+}
+
+pub(crate) fn write_file_atomic_with_mode(
+    final_path: &Path,
+    contents: impl AsRef<[u8]>,
+    mode: u32,
+) -> Result<(), LooseleafError> {
     let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.as_file_mut().write_all(contents.as_ref())?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
     tmp.persist(final_path)
         .map_err(|err| LooseleafError::Io(err.error))?;
     Ok(())
+}
+
+pub(crate) fn canonicalize_existing_prefix(raw_path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in raw_path.components() {
+        match component {
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+
+    let mut suffix = Vec::new();
+    let mut cursor = normalized.as_path();
+    loop {
+        if let Ok(mut resolved) = fs::canonicalize(cursor) {
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Some(normalized);
+        };
+        suffix.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
 }
 
 /// Moves `src` to `dst` using `rename`, falling back to staged recursive copy + source removal

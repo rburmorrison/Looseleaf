@@ -1,5 +1,4 @@
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -10,11 +9,12 @@ use crate::core::apparmor::{
     AppArmorAbi, AppArmorManagedState, AppArmorProfileSpec, AppArmorTargetResolution,
     profile_file_name, render_apparmor_profile, resolve_apparmor_target_relpath,
 };
-use crate::core::elf::{ElfClassification, parse_elf_header};
-use crate::core::heuristics::{EXECUTABLE_PRUNED_DIRS, is_dir_name_pruned, is_helper_binary_name};
+use crate::core::heuristics::{
+    EXECUTABLE_PRUNED_DIRS, is_candidate_app_binary, is_dir_name_pruned,
+};
 use crate::core::safety::{PathSafetyError, sanitize_archive_relpath};
 use crate::core::types::{AppArmorConfig, AppId, AppManifest, ManifestPackageKind};
-use crate::extract::read_elf_program_headers;
+use crate::extract::is_elf_executable;
 use crate::extract::scanner::file_starts_with_shebang;
 use crate::platform::apparmor::{
     SYSTEM_APPARMOR_DIR, current_effective_uid, detect_host_apparmor_support,
@@ -64,7 +64,7 @@ pub fn inspect_installed_app_apparmor(
         };
     };
 
-    let app_dir = paths.apps_dir.join(app_id.as_str());
+    let app_dir = paths.app_dir(&app_id);
     let profile_path =
         PathBuf::from(SYSTEM_APPARMOR_DIR).join(profile_file_name(&app_id, owner_uid));
     let is_single_file_appimage = manifest.package_kind == ManifestPackageKind::AppImage;
@@ -156,7 +156,7 @@ pub fn apply_apparmor_profile_for_installed_app(
         ));
     };
 
-    let app_dir = paths.apps_dir.join(app_id.as_str());
+    let app_dir = paths.app_dir(&app_id);
     let target_abs = resolve_contained_app_path(&app_dir, &relpath)?;
     if !target_abs.is_file() {
         return Err(LooseleafError::Message(format!(
@@ -191,7 +191,7 @@ pub fn remove_apparmor_profile_for_installed_app(
         .map_err(|err| LooseleafError::Message(format!("Invalid application ID: {err}")))?;
     remove_profile_via_pkexec(&app_id)?;
 
-    let app_dir = paths.apps_dir.join(app_id.as_str());
+    let app_dir = paths.app_dir(&app_id);
     let mut updated = manifest.clone();
     updated.apparmor = None;
     write_manifest_atomic(&app_dir, &updated)?;
@@ -210,7 +210,7 @@ pub fn launch_installed_app(
 ) -> Result<(), LooseleafError> {
     let app_id = AppId::parse(&manifest.app_id)
         .map_err(|err| LooseleafError::Message(format!("Invalid application ID: {err}")))?;
-    let app_dir = paths.apps_dir.join(app_id.as_str());
+    let app_dir = paths.app_dir(&app_id);
     let exec_abs = resolve_contained_app_path(&app_dir, &manifest.launch.executable_relpath)?;
     if !exec_abs.is_file() {
         return Err(LooseleafError::Message(format!(
@@ -306,14 +306,9 @@ fn find_installed_sibling_elf(app_dir: &Path, chrome_sandbox_rel: &str) -> Optio
         .map(|entry| entry.path())
         .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
         .filter(|path| {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
-            let lower = name.to_ascii_lowercase();
-            let is_so = Path::new(&lower)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("so"));
-            !is_helper_binary_name(name) && !is_so && !lower.contains(".so.")
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_candidate_app_binary)
         })
         .collect();
     candidates.sort();
@@ -325,21 +320,7 @@ fn find_installed_sibling_elf(app_dir: &Path, chrome_sandbox_rel: &str) -> Optio
         if !canon_path.starts_with(&canon_app_dir) {
             continue;
         }
-        let Ok(mut file) = File::open(&canon_path) else {
-            continue;
-        };
-        let mut prefix = [0_u8; 64];
-        let Ok(read_bytes) = file.read(&mut prefix) else {
-            continue;
-        };
-        let Some(info) = parse_elf_header(&prefix[..read_bytes]) else {
-            continue;
-        };
-        if let Ok(summary) = read_elf_program_headers(&mut file, &info)
-            && matches!(
-                summary.classification,
-                ElfClassification::StaticExecutable | ElfClassification::PieExecutable
-            )
+        if is_elf_executable(&canon_path)
             && let Ok(rel) = canon_path.strip_prefix(&canon_app_dir)
         {
             return Some(rel.to_string_lossy().replace('\\', "/"));

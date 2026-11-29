@@ -24,7 +24,9 @@ use crate::platform::apparmor::{
     current_effective_uid, detect_host_apparmor_support, inspect_installed_profile_state,
 };
 use crate::platform::desktop::resolve_managed_icon_path;
-use crate::platform::fs_ops::{compute_dir_size_bytes, remove_any_path};
+use crate::platform::fs_ops::{
+    canonicalize_existing_prefix, compute_dir_size_bytes, remove_any_path,
+};
 use crate::platform::paths::LooseleafPaths;
 use crate::platform::store::{create_staging_dir, load_all_manifests};
 use crate::ui::install_model::{
@@ -237,7 +239,8 @@ fn build_initial_inspection_draft(
         blocked_mime_types: filtered_mime.blocked,
         host_apparmor_abi: detect_host_apparmor_support(),
         owner_uid: current_effective_uid(),
-        apps_dir: canonicalize_longest_existing_prefix(&paths.apps_dir),
+        apps_dir: canonicalize_existing_prefix(&paths.apps_dir)
+            .unwrap_or_else(|| paths.apps_dir.clone()),
         existing_app_ids: Vec::new(),
         detected_chromium_sandbox,
         chrome_sandbox_relpath: discovered.chrome_sandbox_relpath,
@@ -545,7 +548,7 @@ fn inspect_existing_apparmor_profile(
 ) -> Option<ExistingAppArmorDiskProfile> {
     let app_id = AppId::parse(&manifest.app_id).ok()?;
     let owner_uid = current_effective_uid();
-    let app_dir = paths.apps_dir.join(app_id.as_str());
+    let app_dir = paths.app_dir(&app_id);
     let expected_rel = manifest
         .apparmor
         .as_ref()
@@ -576,26 +579,4 @@ fn inspect_existing_apparmor_profile(
             Some(ExistingAppArmorDiskProfile::UnownedConflict)
         }
     }
-}
-
-fn canonicalize_longest_existing_prefix(path: &Path) -> PathBuf {
-    let mut suffix = Vec::new();
-    let mut current = path.to_path_buf();
-
-    while !current.exists() {
-        let Some(name) = current.file_name() else {
-            return path.to_path_buf();
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = current.parent() else {
-            return path.to_path_buf();
-        };
-        current = parent.to_path_buf();
-    }
-
-    let mut resolved = fs::canonicalize(&current).unwrap_or(current);
-    for part in suffix.into_iter().rev() {
-        resolved.push(part);
-    }
-    resolved
 }

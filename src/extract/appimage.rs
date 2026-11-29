@@ -12,14 +12,13 @@ use crate::core::elf::{
     AppImageMagic, ElfClassification, classify_from_program_headers, compute_elf_end_offset,
     is_valid_squashfs_v4_superblock, parse_elf_header,
 };
-use crate::core::heuristics::{RawIconCandidate, is_helper_binary_name};
+use crate::core::heuristics::{RawIconCandidate, is_candidate_app_binary};
 use crate::core::image_probe::IconFormat;
 use crate::core::safety::{PathSafetyError, sanitize_archive_relpath, validate_symlink_target};
 use crate::core::types::EmbeddedDesktopMetadata;
 use crate::extract::{
-    CancelToken, ExtractionBudget, IconCacheBudget, cache_icon_candidate,
-    copy_with_cancel_and_budget, create_validated_symlink, ensure_no_symlink_ancestors,
-    prepare_output_path, read_elf_program_headers, verify_all_symlinks_contained,
+    CancelToken, ExtractionBudget, ExtractionSink, IconCacheBudget, cache_icon_candidate,
+    read_elf_program_headers, verify_all_symlinks_contained,
 };
 
 const MAX_DESKTOP_FILE_BYTES: usize = 256 * 1024;
@@ -186,15 +185,11 @@ fn detect_squashfs_chromium_sandbox(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 return false;
             };
-            let lower = name.to_ascii_lowercase();
-            let is_so = Path::new(&lower)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("so"));
-            !is_helper_binary_name(name)
-                && !is_so
-                && !lower.contains(".so.")
+            is_candidate_app_binary(name)
                 && !matches!(
-                    Path::new(&lower).extension().and_then(|e| e.to_str()),
+                    Path::new(&name.to_ascii_lowercase())
+                        .extension()
+                        .and_then(|e| e.to_str()),
                     Some("pak" | "bin" | "dat" | "json" | "png" | "svg" | "desktop" | "txt")
                 )
         })
@@ -301,8 +296,7 @@ pub(crate) fn unpack_type2_appimage_with_budget(
 
     let total_nodes = filesystem.files().count().max(1);
     let mut processed = 0_usize;
-    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
-    let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut sink = ExtractionSink::new(dest_payload_dir, cancel, budget);
 
     for node in filesystem.files() {
         if cancel.is_cancelled() {
@@ -323,34 +317,24 @@ pub(crate) fn unpack_type2_appimage_with_budget(
         if stripped.as_os_str().is_empty() {
             continue;
         }
-        budget.record_entry()?;
+        sink.record_entry()?;
         let relpath = sanitize_archive_relpath(stripped)?;
 
         match &node.inner {
             InnerNode::Dir(_) => {
-                ensure_no_symlink_ancestors(dest_payload_dir, &relpath)?;
-                let target_path = dest_payload_dir.join(&relpath);
-                fs::create_dir_all(&target_path)?;
-                deferred_dir_modes.push((
-                    target_path,
-                    u32::from(node.header.permissions & 0o755) | 0o700,
-                ));
+                sink.extract_dir(&relpath, Some(u32::from(node.header.permissions)))?;
             }
             InnerNode::File(file_reader) => {
-                let target_path = prepare_output_path(dest_payload_dir, &relpath)?;
                 let mut src = filesystem
                     .file(file_reader)
                     .reader_checked()
                     .map_err(|err| {
                         LooseleafError::Message(format!("SquashFS read error: {err}"))
                     })?;
-                let mut dst = File::create(&target_path)?;
-                copy_with_cancel_and_budget(&mut src, &mut dst, cancel, budget)?;
-                let mode = u32::from(node.header.permissions & 0o755) | 0o600;
-                fs::set_permissions(&target_path, fs::Permissions::from_mode(mode))?;
+                sink.extract_file(&relpath, &mut src, u32::from(node.header.permissions))?;
             }
             InnerNode::Symlink(link_node) => {
-                deferred_symlinks.push((relpath, link_node.link.clone()));
+                sink.defer_symlink(relpath, link_node.link.clone());
             }
             InnerNode::CharacterDevice(_)
             | InnerNode::BlockDevice(_)
@@ -359,13 +343,7 @@ pub(crate) fn unpack_type2_appimage_with_budget(
         }
     }
 
-    for (relpath, link_target) in deferred_symlinks {
-        create_validated_symlink(dest_payload_dir, &relpath, &link_target)?;
-    }
-
-    for (dir_path, mode) in deferred_dir_modes.into_iter().rev() {
-        let _ = fs::set_permissions(dir_path, fs::Permissions::from_mode(mode));
-    }
+    sink.finalize()?;
 
     verify_all_symlinks_contained(dest_payload_dir)?;
 

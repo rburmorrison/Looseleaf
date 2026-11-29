@@ -384,15 +384,11 @@ fn score_executable_candidate(
         .as_deref()
         .is_some_and(|exec| exec.eq_ignore_ascii_case(&file_name));
 
-    let is_shared_lib_name = Path::new(&lower_name)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
-        || lower_name.contains(".so.");
     let is_in_lib_dir = lower_path.starts_with("lib/")
         || lower_path.starts_with("lib64/")
         || lower_path.starts_with("usr/lib/")
         || lower_path.starts_with("usr/lib64/");
-    if (is_shared_lib_name || is_in_lib_dir) && !matches_desktop_exec {
+    if (is_shared_library_name(&file_name) || is_in_lib_dir) && !matches_desktop_exec {
         return None;
     }
 
@@ -610,6 +606,22 @@ fn normalized_name_targets(hints: &PackageHints) -> HashSet<String> {
         }
     }
     targets
+}
+
+/// Reports whether `file_name` looks like a `.so` shared library or versioned `.so.*` object.
+#[must_use]
+pub fn is_shared_library_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    Path::new(&lower)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
+        || lower.contains(".so.")
+}
+
+/// Reports whether `file_name` is a plausible application binary (neither helper nor `.so`).
+#[must_use]
+pub fn is_candidate_app_binary(file_name: &str) -> bool {
+    !is_helper_binary_name(file_name) && !is_shared_library_name(file_name)
 }
 
 /// Reports whether `file_name` matches a known runtime helper/sidecar binary name.

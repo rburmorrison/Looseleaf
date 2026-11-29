@@ -7,7 +7,7 @@ use walkdir::WalkDir;
 
 use crate::LooseleafError;
 use crate::core::desktop_entry::parse_desktop_entry;
-use crate::core::elf::{ElfClassification, has_shebang, parse_elf_header};
+use crate::core::elf::{ElfClassification, has_shebang};
 use crate::core::heuristics::{
     DiscoveredExecutableKind, EXECUTABLE_PRUNED_DIRS, ICON_PRUNED_DIRS, RawExecutableCandidate,
     RawIconCandidate, is_dir_name_pruned, is_path_pruned,
@@ -15,8 +15,7 @@ use crate::core::heuristics::{
 use crate::core::image_probe::IconFormat;
 use crate::core::types::{ElectronPackageMetadata, EmbeddedDesktopMetadata};
 use crate::extract::{
-    CancelToken, IconCacheBudget, cache_icon_candidate, inspect_asar_if_present,
-    read_elf_program_headers,
+    CancelToken, IconCacheBudget, cache_icon_candidate, inspect_asar_if_present, probe_elf_file,
 };
 
 const MAX_EXECUTABLE_SCAN_DEPTH: usize = 4;
@@ -100,8 +99,7 @@ pub fn inspect_standalone_file(path: &Path) -> Result<StandaloneFileKind, Loosel
     let bytes_read = file.read(&mut prefix)?;
     let slice = &prefix[..bytes_read];
 
-    if let Some(info) = parse_elf_header(slice) {
-        let summary = read_elf_program_headers(&mut file, &info)?;
+    if let Some((_, summary)) = probe_elf_file(&mut file, slice)? {
         return match summary.classification {
             ElfClassification::StaticExecutable | ElfClassification::PieExecutable => {
                 Ok(StandaloneFileKind::ElfExecutable)
@@ -329,8 +327,7 @@ fn probe_executable_file(
     let bytes_read = file.read(&mut prefix).ok()?;
     let slice = &prefix[..bytes_read];
 
-    if let Some(info) = parse_elf_header(slice) {
-        let summary = read_elf_program_headers(&mut file, &info).ok()?;
+    if let Some((_, summary)) = probe_elf_file(&mut file, slice).ok()? {
         return matches!(
             summary.classification,
             ElfClassification::StaticExecutable | ElfClassification::PieExecutable

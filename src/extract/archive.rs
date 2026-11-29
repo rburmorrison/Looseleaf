@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use bzip2::read::BzDecoder;
@@ -11,10 +10,9 @@ use zip::ZipArchive;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::LooseleafError;
-use crate::core::safety::{PathSafetyError, sanitize_archive_relpath};
+use crate::core::safety::sanitize_archive_relpath;
 use crate::extract::{
-    CancelToken, ExtractionBudget, copy_with_cancel_and_budget, create_validated_symlink,
-    ensure_no_symlink_ancestors, prepare_output_path, verify_all_symlinks_contained,
+    CancelToken, ExtractionBudget, ExtractionSink, verify_all_symlinks_contained,
 };
 
 /// Supported compressed archive formats.
@@ -66,11 +64,6 @@ pub struct StagedArchive {
     pub unwrapped_dir_name: Option<String>,
 }
 
-struct DeferredSymlink {
-    relpath: PathBuf,
-    target: PathBuf,
-}
-
 /// Safely extracts an archive into `staging_dir/payload`, unwrapping a single wrapper folder.
 ///
 /// # Errors
@@ -114,27 +107,14 @@ pub(crate) fn extract_archive_to_staging_with_budget(
         extract_zip_file(archive_path, &raw_dir, cancel, on_progress, budget)?;
     } else {
         let file = BufReader::new(File::open(archive_path)?);
-        match format {
-            ArchiveFormat::TarGz => {
-                extract_tar_stream(GzDecoder::new(file), &raw_dir, cancel, on_progress, budget)?;
-            }
-            ArchiveFormat::TarXz => {
-                extract_tar_stream(XzDecoder::new(file), &raw_dir, cancel, on_progress, budget)?;
-            }
-            ArchiveFormat::TarZst => {
-                extract_tar_stream(
-                    ZstdDecoder::new(file)?,
-                    &raw_dir,
-                    cancel,
-                    on_progress,
-                    budget,
-                )?;
-            }
-            ArchiveFormat::TarBz2 => {
-                extract_tar_stream(BzDecoder::new(file), &raw_dir, cancel, on_progress, budget)?;
-            }
+        let decoder: Box<dyn Read> = match format {
+            ArchiveFormat::TarGz => Box::new(GzDecoder::new(file)),
+            ArchiveFormat::TarXz => Box::new(XzDecoder::new(file)),
+            ArchiveFormat::TarZst => Box::new(ZstdDecoder::new(file)?),
+            ArchiveFormat::TarBz2 => Box::new(BzDecoder::new(file)),
             ArchiveFormat::Zip => unreachable!(),
-        }
+        };
+        extract_tar_stream(decoder, &raw_dir, cancel, on_progress, budget)?;
     }
 
     let staged = unwrap_staging_payload(&raw_dir, &staging_dir.join("payload"))?;
@@ -142,8 +122,8 @@ pub(crate) fn extract_archive_to_staging_with_budget(
     Ok(staged)
 }
 
-fn extract_tar_stream<R: Read>(
-    reader: R,
+fn extract_tar_stream(
+    reader: Box<dyn Read>,
     raw_dir: &Path,
     cancel: &CancelToken,
     on_progress: &dyn Fn(&str),
@@ -155,9 +135,7 @@ fn extract_tar_stream<R: Read>(
         .map_err(|err| LooseleafError::Message(format!("Failed to read tar archive: {err}")))?;
 
     let mut count = 0_usize;
-    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
-    let mut deferred_symlinks: Vec<DeferredSymlink> = Vec::new();
-    let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut sink = ExtractionSink::new(raw_dir, cancel, budget);
 
     for entry_result in &mut entries {
         if cancel.is_cancelled() {
@@ -174,7 +152,7 @@ fn extract_tar_stream<R: Read>(
             continue;
         }
 
-        budget.record_entry()?;
+        sink.record_entry()?;
         let relpath = sanitize_archive_relpath(&raw_path)?;
         let entry_type = entry.header().entry_type();
         let raw_mode = entry.header().mode().unwrap_or(0o644);
@@ -186,19 +164,10 @@ fn extract_tar_stream<R: Read>(
 
         match entry_type {
             EntryType::Directory => {
-                ensure_no_symlink_ancestors(raw_dir, &relpath)?;
-                let target_path = raw_dir.join(&relpath);
-                fs::create_dir_all(&target_path)?;
-                deferred_dir_modes.push((target_path, (raw_mode & 0o755) | 0o700));
+                sink.extract_dir(&relpath, Some(raw_mode))?;
             }
             EntryType::Regular | EntryType::Continuous => {
-                let target_path = prepare_output_path(raw_dir, &relpath)?;
-                let mut out_file = File::create(&target_path)?;
-                copy_with_cancel_and_budget(&mut entry, &mut out_file, cancel, budget)?;
-                fs::set_permissions(
-                    &target_path,
-                    fs::Permissions::from_mode((raw_mode & 0o755) | 0o600),
-                )?;
+                sink.extract_file(&relpath, &mut entry, raw_mode)?;
             }
             EntryType::Symlink => {
                 let target = entry
@@ -208,7 +177,7 @@ fn extract_tar_stream<R: Read>(
                         LooseleafError::Message("Symlink entry missing target".to_owned())
                     })?
                     .into_owned();
-                deferred_symlinks.push(DeferredSymlink { relpath, target });
+                sink.defer_symlink(relpath, target);
             }
             EntryType::Link => {
                 let link_target = entry
@@ -218,51 +187,13 @@ fn extract_tar_stream<R: Read>(
                         LooseleafError::Message("Hardlink entry missing target".to_owned())
                     })?;
                 let safe_target = sanitize_archive_relpath(&link_target)?;
-                deferred_hardlinks.push((relpath, safe_target));
+                sink.defer_hardlink(relpath, safe_target);
             }
             _ => {}
         }
     }
 
-    finalize_tar_links(
-        raw_dir,
-        deferred_hardlinks,
-        deferred_symlinks,
-        deferred_dir_modes,
-    )
-}
-
-fn finalize_tar_links(
-    raw_dir: &Path,
-    deferred_hardlinks: Vec<(PathBuf, PathBuf)>,
-    deferred_symlinks: Vec<DeferredSymlink>,
-    deferred_dir_modes: Vec<(PathBuf, u32)>,
-) -> Result<(), LooseleafError> {
-    for (relpath, safe_target) in deferred_hardlinks {
-        ensure_no_symlink_ancestors(raw_dir, &safe_target)?;
-        let resolved_target = raw_dir.join(&safe_target);
-        let meta = fs::symlink_metadata(&resolved_target).map_err(|_| {
-            LooseleafError::Message(format!(
-                "Hardlink target {} does not exist",
-                safe_target.display()
-            ))
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(PathSafetyError::SymlinkEscapesRoot.into());
-        }
-        let target_path = prepare_output_path(raw_dir, &relpath)?;
-        fs::hard_link(resolved_target, target_path)?;
-    }
-
-    for link in deferred_symlinks {
-        create_validated_symlink(raw_dir, &link.relpath, &link.target)?;
-    }
-
-    for (dir_path, mode) in deferred_dir_modes.into_iter().rev() {
-        let _ = fs::set_permissions(dir_path, fs::Permissions::from_mode(mode));
-    }
-
-    Ok(())
+    sink.finalize()
 }
 
 fn extract_zip_file(
@@ -277,7 +208,7 @@ fn extract_zip_file(
         .map_err(|err| LooseleafError::Message(format!("Failed to read ZIP archive: {err}")))?;
 
     let total = archive.len();
-    let mut deferred_symlinks: Vec<DeferredSymlink> = Vec::new();
+    let mut sink = ExtractionSink::new(raw_dir, cancel, budget);
 
     for index in 0..total {
         if cancel.is_cancelled() {
@@ -300,19 +231,12 @@ fn extract_zip_file(
             continue;
         }
 
-        budget.record_entry()?;
+        sink.record_entry()?;
         let relpath = sanitize_archive_relpath(Path::new(&raw_name))?;
+        let unix_mode = entry.unix_mode();
 
         if entry.is_dir() {
-            ensure_no_symlink_ancestors(raw_dir, &relpath)?;
-            let target_path = raw_dir.join(&relpath);
-            fs::create_dir_all(&target_path)?;
-            if let Some(mode) = entry.unix_mode() {
-                fs::set_permissions(
-                    &target_path,
-                    fs::Permissions::from_mode((mode & 0o755) | 0o700),
-                )?;
-            }
+            sink.extract_dir(&relpath, unix_mode)?;
             continue;
         }
 
@@ -323,29 +247,14 @@ fn extract_zip_file(
                 .take(16 * 1024)
                 .read_to_string(&mut target_buf)
                 .map_err(|err| LooseleafError::Message(format!("Invalid ZIP symlink: {err}")))?;
-            deferred_symlinks.push(DeferredSymlink {
-                relpath,
-                target: PathBuf::from(target_buf),
-            });
+            sink.defer_symlink(relpath, PathBuf::from(target_buf));
             continue;
         }
 
-        let target_path = prepare_output_path(raw_dir, &relpath)?;
-        let mut out_file = File::create(&target_path)?;
-        copy_with_cancel_and_budget(&mut entry, &mut out_file, cancel, budget)?;
-
-        let mode = entry.unix_mode().unwrap_or(0o644);
-        fs::set_permissions(
-            &target_path,
-            fs::Permissions::from_mode((mode & 0o755) | 0o600),
-        )?;
+        sink.extract_file(&relpath, &mut entry, unix_mode.unwrap_or(0o644))?;
     }
 
-    for link in deferred_symlinks {
-        create_validated_symlink(raw_dir, &link.relpath, &link.target)?;
-    }
-
-    Ok(())
+    sink.finalize()
 }
 
 fn unwrap_staging_payload(

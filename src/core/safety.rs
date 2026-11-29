@@ -50,6 +50,54 @@ pub fn sanitize_archive_relpath(raw: &Path) -> Result<PathBuf, PathSafetyError> 
     Ok(normalized)
 }
 
+pub(crate) fn parent_normal_components(rel: &Path) -> Vec<PathBuf> {
+    rel.parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(PathBuf::from(part)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn walk_relative_target<E: From<PathSafetyError>>(
+    stack: &mut Vec<PathBuf>,
+    target: &Path,
+    mut on_normal: impl FnMut(&mut Vec<PathBuf>) -> Result<(), E>,
+) -> Result<(), E> {
+    if target.as_os_str().is_empty() {
+        return Err(PathSafetyError::EmptyPath.into());
+    }
+
+    if target.is_absolute() {
+        return Err(PathSafetyError::AbsolutePath.into());
+    }
+
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if part.as_encoded_bytes().contains(&0) {
+                    return Err(PathSafetyError::InvalidComponent.into());
+                }
+                stack.push(PathBuf::from(part));
+                on_normal(stack)?;
+            }
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(PathSafetyError::SymlinkEscapesRoot.into());
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(PathSafetyError::AbsolutePath.into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Lexically resolves a symlink target relative to `link_relpath` and ensures it stays inside root.
 ///
 /// # Errors
@@ -60,44 +108,8 @@ pub fn validate_symlink_target(
     link_relpath: &Path,
     target: &Path,
 ) -> Result<PathBuf, PathSafetyError> {
-    if target.as_os_str().is_empty() {
-        return Err(PathSafetyError::EmptyPath);
-    }
-
-    if target.is_absolute() {
-        return Err(PathSafetyError::AbsolutePath);
-    }
-
-    let mut stack: Vec<PathBuf> = link_relpath
-        .parent()
-        .map(|parent| {
-            parent
-                .components()
-                .filter_map(|component| match component {
-                    Component::Normal(part) => Some(PathBuf::from(part)),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for component in target.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(part) => {
-                if part.as_encoded_bytes().contains(&0) {
-                    return Err(PathSafetyError::InvalidComponent);
-                }
-                stack.push(PathBuf::from(part));
-            }
-            Component::ParentDir => {
-                if stack.pop().is_none() {
-                    return Err(PathSafetyError::SymlinkEscapesRoot);
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return Err(PathSafetyError::AbsolutePath),
-        }
-    }
+    let mut stack = parent_normal_components(link_relpath);
+    walk_relative_target(&mut stack, target, |_| Ok::<(), PathSafetyError>(()))?;
 
     if stack.is_empty() {
         return Ok(PathBuf::from("."));

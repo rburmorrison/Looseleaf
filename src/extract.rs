@@ -6,7 +6,7 @@ pub mod scanner;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +14,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use walkdir::WalkDir;
 
 use crate::LooseleafError;
-use crate::core::elf::{ElfHeaderInfo, ElfProgramHeaderSummary, classify_from_program_headers};
+use crate::core::elf::{
+    ElfClassification, ElfHeaderInfo, ElfProgramHeaderSummary, classify_from_program_headers,
+    parse_elf_header,
+};
 use crate::core::heuristics::RawIconCandidate;
 use crate::core::image_probe::{IconFormat, is_valid_svg, probe_raster_dimensions};
-use crate::core::safety::{PathSafetyError, sanitize_archive_relpath, validate_symlink_target};
+use crate::core::safety::{
+    PathSafetyError, parent_normal_components, sanitize_archive_relpath, validate_symlink_target,
+    walk_relative_target,
+};
 use crate::extract::asar::{AsarInspection, inspect_asar_with_budget};
 
 pub(crate) const MAX_CACHED_ICONS_PER_INSPECTION: usize = 128;
@@ -115,6 +121,103 @@ impl CancelToken {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct ExtractionSink<'a> {
+    root: &'a Path,
+    cancel: &'a CancelToken,
+    budget: &'a mut ExtractionBudget,
+    deferred_dir_modes: Vec<(PathBuf, u32)>,
+    deferred_symlinks: Vec<(PathBuf, PathBuf)>,
+    deferred_hardlinks: Vec<(PathBuf, PathBuf)>,
+}
+
+impl<'a> ExtractionSink<'a> {
+    pub(crate) const fn new(
+        root: &'a Path,
+        cancel: &'a CancelToken,
+        budget: &'a mut ExtractionBudget,
+    ) -> Self {
+        Self {
+            root,
+            cancel,
+            budget,
+            deferred_dir_modes: Vec::new(),
+            deferred_symlinks: Vec::new(),
+            deferred_hardlinks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn record_entry(&mut self) -> Result<(), LooseleafError> {
+        self.budget.record_entry()
+    }
+
+    pub(crate) fn extract_dir(
+        &mut self,
+        relpath: &Path,
+        unix_mode: Option<u32>,
+    ) -> Result<(), LooseleafError> {
+        ensure_no_symlink_ancestors(self.root, relpath)?;
+        let target_path = self.root.join(relpath);
+        fs::create_dir_all(&target_path)?;
+        if let Some(mode) = unix_mode {
+            self.deferred_dir_modes
+                .push((target_path, (mode & 0o755) | 0o700));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn extract_file(
+        &mut self,
+        relpath: &Path,
+        src: &mut dyn Read,
+        unix_mode: u32,
+    ) -> Result<(), LooseleafError> {
+        let target_path = prepare_output_path(self.root, relpath)?;
+        let mut out_file = File::create(&target_path)?;
+        copy_with_cancel_and_budget(src, &mut out_file, self.cancel, self.budget)?;
+        fs::set_permissions(
+            &target_path,
+            fs::Permissions::from_mode((unix_mode & 0o755) | 0o600),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn defer_symlink(&mut self, relpath: PathBuf, target: PathBuf) {
+        self.deferred_symlinks.push((relpath, target));
+    }
+
+    pub(crate) fn defer_hardlink(&mut self, relpath: PathBuf, target: PathBuf) {
+        self.deferred_hardlinks.push((relpath, target));
+    }
+
+    pub(crate) fn finalize(self) -> Result<(), LooseleafError> {
+        for (relpath, safe_target) in self.deferred_hardlinks {
+            ensure_no_symlink_ancestors(self.root, &safe_target)?;
+            let resolved_target = self.root.join(&safe_target);
+            let meta = fs::symlink_metadata(&resolved_target).map_err(|_| {
+                LooseleafError::Message(format!(
+                    "Hardlink target {} does not exist",
+                    safe_target.display()
+                ))
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(PathSafetyError::SymlinkEscapesRoot.into());
+            }
+            let target_path = prepare_output_path(self.root, &relpath)?;
+            fs::hard_link(resolved_target, target_path)?;
+        }
+
+        for (relpath, link_target) in self.deferred_symlinks {
+            create_validated_symlink(self.root, &relpath, &link_target)?;
+        }
+
+        for (dir_path, mode) in self.deferred_dir_modes.into_iter().rev() {
+            fs::set_permissions(dir_path, fs::Permissions::from_mode(mode))?;
+        }
+
+        Ok(())
     }
 }
 
@@ -227,6 +330,37 @@ pub(crate) fn read_elf_program_headers(
     Ok(classify_from_program_headers(info, &phdr_buf))
 }
 
+pub(crate) fn probe_elf_file(
+    file: &mut File,
+    prefix: &[u8],
+) -> Result<Option<(ElfHeaderInfo, ElfProgramHeaderSummary)>, LooseleafError> {
+    let Some(info) = parse_elf_header(prefix) else {
+        return Ok(None);
+    };
+    let summary = read_elf_program_headers(file, &info)?;
+    Ok(Some((info, summary)))
+}
+
+pub(crate) fn is_elf_executable(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut prefix = [0_u8; 64];
+    file.read(&mut prefix)
+        .ok()
+        .and_then(|read_bytes| {
+            probe_elf_file(&mut file, &prefix[..read_bytes])
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|(_, summary)| {
+            matches!(
+                summary.classification,
+                ElfClassification::StaticExecutable | ElfClassification::PieExecutable
+            )
+        })
+}
+
 pub(crate) fn ensure_no_symlink_ancestors(
     root: &Path,
     relpath: &Path,
@@ -272,7 +406,7 @@ pub(crate) fn prepare_output_path(root: &Path, relpath: &Path) -> Result<PathBuf
     Ok(target_path)
 }
 
-pub(crate) fn create_validated_symlink(
+fn create_validated_symlink(
     root: &Path,
     relpath: &Path,
     link_target: &Path,
@@ -321,22 +455,9 @@ fn verify_symlink_chain_inside_root(
 ) -> Result<(), LooseleafError> {
     const MAX_SYMLINK_EXPANSIONS: usize = 40;
 
-    let mut active_links = HashSet::new();
-    active_links.insert(start_rel.to_path_buf());
+    let mut active_links = HashSet::from([start_rel.to_path_buf()]);
     let mut remaining_expansions = MAX_SYMLINK_EXPANSIONS;
-
-    let mut stack: Vec<PathBuf> = start_rel
-        .parent()
-        .map(|parent| {
-            parent
-                .components()
-                .filter_map(|component| match component {
-                    Component::Normal(part) => Some(PathBuf::from(part)),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut stack = parent_normal_components(start_rel);
 
     resolve_target_components_in_root(
         root,
@@ -354,56 +475,28 @@ fn resolve_target_components_in_root(
     active_links: &mut HashSet<PathBuf>,
     remaining_expansions: &mut usize,
 ) -> Result<(), LooseleafError> {
-    if target.as_os_str().is_empty() {
-        return Err(PathSafetyError::EmptyPath.into());
-    }
-    if target.is_absolute() {
-        return Err(PathSafetyError::AbsolutePath.into());
-    }
-
-    for component in target.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(part) => {
-                if part.as_encoded_bytes().contains(&0) {
-                    return Err(PathSafetyError::InvalidComponent.into());
-                }
-                stack.push(PathBuf::from(part));
-
-                let rel: PathBuf = stack.iter().collect();
-                let disk_path = root.join(&rel);
-                if let Ok(meta) = fs::symlink_metadata(&disk_path)
-                    && meta.file_type().is_symlink()
-                {
-                    if *remaining_expansions == 0 || !active_links.insert(rel.clone()) {
-                        return Err(PathSafetyError::SymlinkEscapesRoot.into());
-                    }
-                    *remaining_expansions -= 1;
-                    let nested_target = fs::read_link(&disk_path)?;
-                    stack.pop();
-                    let nested_result = resolve_target_components_in_root(
-                        root,
-                        stack,
-                        &nested_target,
-                        active_links,
-                        remaining_expansions,
-                    );
-                    active_links.remove(&rel);
-                    nested_result?;
-                }
+    walk_relative_target(stack, target, |current_stack| {
+        let rel: PathBuf = current_stack.iter().collect();
+        let disk_path = root.join(&rel);
+        if fs::symlink_metadata(&disk_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            if *remaining_expansions == 0 || !active_links.insert(rel.clone()) {
+                return Err(PathSafetyError::SymlinkEscapesRoot.into());
             }
-            Component::ParentDir => {
-                if stack.pop().is_none() {
-                    return Err(PathSafetyError::SymlinkEscapesRoot.into());
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(PathSafetyError::AbsolutePath.into());
-            }
+            *remaining_expansions -= 1;
+            let nested_target = fs::read_link(&disk_path)?;
+            current_stack.pop();
+            let nested_result = resolve_target_components_in_root(
+                root,
+                current_stack,
+                &nested_target,
+                active_links,
+                remaining_expansions,
+            );
+            active_links.remove(&rel);
+            nested_result?;
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 pub(crate) fn inspect_asar_if_present(

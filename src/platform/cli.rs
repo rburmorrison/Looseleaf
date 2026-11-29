@@ -1,13 +1,14 @@
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Read};
+use std::os::unix::fs::symlink;
+use std::path::{Component, Path};
 
-use tempfile::{Builder, NamedTempFile};
+use tempfile::Builder;
 
 use crate::LooseleafError;
 use crate::core::cli_wrapper::{is_valid_cli_command, parse_wrapper_owner, render_cli_wrapper};
 use crate::core::types::{AppId, CliTargetState, LaunchConfig};
+use crate::platform::fs_ops::{canonicalize_existing_prefix, write_file_atomic_with_mode};
 use crate::platform::paths::LooseleafPaths;
 
 /// Inspects `paths.cli_bin_dir/<command_name>` to determine availability and Looseleaf ownership.
@@ -78,8 +79,8 @@ fn inspect_cli_symlink(paths: &LooseleafPaths, target_path: &Path) -> CliTargetS
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if let (Some(norm_apps), Some(norm_dest)) = (
-                resolve_with_existing_prefix(&paths.apps_dir),
-                resolve_with_existing_prefix(&resolved_dest),
+                canonicalize_existing_prefix(&paths.apps_dir),
+                canonicalize_existing_prefix(&resolved_dest),
             ) && let Some(owner_id) = extract_owner_from_apps_path(&norm_apps, &norm_dest)
             {
                 return CliTargetState::OwnedByApp { app_id: owner_id };
@@ -150,11 +151,7 @@ pub fn install_cli_exposure(
         fs::rename(&tmp_link, final_path)?;
     } else {
         let script = render_cli_wrapper(app_id, executable_abs, &launch.arguments, &launch.env);
-        let mut tmp = NamedTempFile::new_in(&paths.cli_bin_dir)?;
-        tmp.as_file_mut().write_all(script.as_bytes())?;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))?;
-        tmp.persist(&final_path)
-            .map_err(|err| LooseleafError::Io(err.error))?;
+        write_file_atomic_with_mode(&final_path, script, 0o700)?;
     }
 
     Ok(())
@@ -199,37 +196,6 @@ fn extract_owner_from_apps_path(apps_dir: &Path, candidate: &Path) -> Option<Str
     let owner = first.to_string_lossy().into_owned();
     AppId::parse(&owner).ok()?;
     Some(owner)
-}
-
-fn resolve_with_existing_prefix(raw_path: &Path) -> Option<PathBuf> {
-    let mut normalized = PathBuf::new();
-    for component in raw_path.components() {
-        match component {
-            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::Normal(part) => normalized.push(part),
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Prefix(_) => return None,
-        }
-    }
-
-    let mut suffix = Vec::new();
-    let mut cursor = normalized.as_path();
-    loop {
-        if let Ok(mut resolved) = fs::canonicalize(cursor) {
-            for part in suffix.into_iter().rev() {
-                resolved.push(part);
-            }
-            return Some(resolved);
-        }
-        let Some(name) = cursor.file_name() else {
-            return Some(normalized);
-        };
-        suffix.push(name.to_os_string());
-        cursor = cursor.parent()?;
-    }
 }
 
 fn cli_conflict_error(command: &str, description: &str) -> LooseleafError {

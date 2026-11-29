@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -62,17 +63,16 @@ pub fn install_profile_via_pkexec(
     app_id: &AppId,
     target_executable_abs_path: &Path,
 ) -> Result<(), LooseleafError> {
-    let helper_bin = resolve_helper_binary_path()?;
-    let output = Command::new(PKEXEC_BIN)
-        .arg(&helper_bin)
-        .arg("install")
-        .arg("--app-id")
-        .arg(app_id.as_str())
-        .arg("--executable")
-        .arg(target_executable_abs_path)
-        .output()?;
-
-    interpret_pkexec_output(&output, "install")
+    run_pkexec_helper(
+        "install",
+        &[
+            OsStr::new("install"),
+            OsStr::new("--app-id"),
+            OsStr::new(app_id.as_str()),
+            OsStr::new("--executable"),
+            target_executable_abs_path.as_os_str(),
+        ],
+    )
 }
 
 /// Invokes `pkexec` on the standalone helper binary to unload and remove
@@ -83,15 +83,24 @@ pub fn install_profile_via_pkexec(
 /// Returns [`LooseleafError::Cancelled`] if the Polkit authentication prompt is dismissed,
 /// or [`LooseleafError`] if the helper binary is missing/invalid or removal fails.
 pub fn remove_profile_via_pkexec(app_id: &AppId) -> Result<(), LooseleafError> {
+    run_pkexec_helper(
+        "remove",
+        &[
+            OsStr::new("remove"),
+            OsStr::new("--app-id"),
+            OsStr::new(app_id.as_str()),
+        ],
+    )
+}
+
+fn run_pkexec_helper(action: &str, args: &[&OsStr]) -> Result<(), LooseleafError> {
     let helper_bin = resolve_helper_binary_path()?;
     let output = Command::new(PKEXEC_BIN)
         .arg(&helper_bin)
-        .arg("remove")
-        .arg("--app-id")
-        .arg(app_id.as_str())
+        .args(args)
         .output()?;
 
-    interpret_pkexec_output(&output, "remove")
+    interpret_pkexec_output(&output, action)
 }
 
 fn resolve_helper_binary_path() -> Result<PathBuf, LooseleafError> {

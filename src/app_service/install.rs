@@ -111,7 +111,7 @@ impl<'a> CommitTransaction<'a> {
             app_id,
             staging_dir,
             commit_dir: staging_dir.join("commit"),
-            final_app_dir: paths.apps_dir.join(app_id.as_str()),
+            final_app_dir: paths.app_dir(app_id),
             backup_app_dir: staging_dir.join("backup_app"),
             backup_meta_dir: staging_dir.join("backup_meta"),
             moved_directory_source: None,
@@ -135,7 +135,7 @@ impl<'a> CommitTransaction<'a> {
             }
         }
 
-        let desktop_name = format!("looseleaf-{}.desktop", self.app_id);
+        let desktop_name = LooseleafPaths::desktop_file_name(self.app_id);
         let desktop_path = self.paths.applications_dir.join(&desktop_name);
         if desktop_path.is_file() {
             let backup_desktop = self.backup_meta_dir.join(&desktop_name);
@@ -196,11 +196,7 @@ impl Drop for CommitTransaction<'_> {
                     );
                 }
             } else {
-                let desktop_path = self
-                    .paths
-                    .applications_dir
-                    .join(format!("looseleaf-{}.desktop", self.app_id));
-                let _ = fs::remove_file(desktop_path);
+                let _ = fs::remove_file(self.paths.desktop_entry_path(self.app_id));
             }
         }
 
@@ -733,7 +729,7 @@ fn write_staged_manifest_and_build_launch(
         size_bytes: compute_dir_size_bytes(commit_dir),
         launch: launch_config,
         desktop: DesktopConfig {
-            desktop_file_name: format!("looseleaf-{app_id}.desktop"),
+            desktop_file_name: LooseleafPaths::desktop_file_name(app_id),
             icon_file_name: icon_file_name.map(str::to_owned),
             comment: comment_opt,
             categories: request.categories.clone(),
@@ -765,7 +761,7 @@ fn apply_opt_in_apparmor_profile(
         .as_deref()
         .unwrap_or(&manifest.launch.executable_relpath)
         .to_owned();
-    let app_dir = paths.apps_dir.join(app_id.as_str());
+    let app_dir = paths.app_dir(app_id);
     let canonical_target = match resolve_contained_app_path(&app_dir, &target_relpath) {
         Ok(path) if path.is_file() => path,
         Ok(path) => {
@@ -846,7 +842,7 @@ fn commit_desktop_and_cli(
         mime_types: request.mime_types.clone(),
     };
 
-    let desktop_file_name = format!("looseleaf-{}.desktop", tx.app_id);
+    let desktop_file_name = LooseleafPaths::desktop_file_name(tx.app_id);
     write_desktop_entry_atomic(
         tx.paths,
         &desktop_file_name,
