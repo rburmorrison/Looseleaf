@@ -28,6 +28,9 @@ jobs:
             desktop-file-utils \
             appstream
 
+      - name: Install rustfmt and clippy components
+        run: rustup component add rustfmt clippy
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:

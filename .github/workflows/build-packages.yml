@@ -103,6 +103,8 @@ jobs:
             appstream \
             curl \
             tar \
+            xz \
+            findutils \
             git
 
       - name: Install Rust stable toolchain
