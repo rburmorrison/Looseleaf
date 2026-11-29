@@ -8,10 +8,10 @@ use libadwaita as adw;
 
 use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::ui::install_model::{
-    AppImagePayloadMode, CliCommandOrigin, EXISTING_ICON_ID, EnvironmentVariableEntry, IconSource,
-    InstallDialogStage, InstallFormState, InstallInspectionDraft, InstallRequest,
-    InstallTargetMode, InstallValidationIssue, SourceFileAction, UpdateTargetOrigin,
-    format_byte_size, is_valid_cli_command,
+    AppImagePayloadMode, CliCommandOrigin, DialogSubmitRequest, EXISTING_ICON_ID,
+    EditInspectionDraft, EnvironmentVariableEntry, IconSource, InstallDialogStage,
+    InstallFormState, InstallInspectionDraft, InstallTargetMode, InstallValidationIssue,
+    SourceFileAction, UpdateTargetOrigin, is_valid_cli_command,
 };
 use crate::ui::{
     build_file_filter, clear_box, connect_apparmor_preview_buttons, on_clicked,
@@ -24,7 +24,7 @@ pub(super) struct EnvRowWidgets {
     key_entry: gtk4::Entry,
 }
 
-pub(super) type SubmitCallback = Rc<dyn Fn(InstallRequest)>;
+pub(super) type SubmitCallback = Rc<dyn Fn(DialogSubmitRequest)>;
 pub(super) type CancelCallback = Rc<dyn Fn()>;
 pub(super) type CliConflictChecker = Rc<dyn Fn(&str, Option<&str>) -> Option<String>>;
 
@@ -54,6 +54,8 @@ mod imp {
         #[template_child]
         pub stage_stack: TemplateChild<gtk4::Stack>,
         #[template_child]
+        pub inspecting_title_label: TemplateChild<gtk4::Label>,
+        #[template_child]
         pub inspecting_message_label: TemplateChild<gtk4::Label>,
         #[template_child]
         pub preview_icon_image: TemplateChild<gtk4::Image>,
@@ -67,6 +69,8 @@ mod imp {
         pub choose_icon_button: TemplateChild<gtk4::Button>,
         #[template_child]
         pub name_row: TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub description_row: TemplateChild<adw::EntryRow>,
         #[template_child]
         pub executable_row: TemplateChild<adw::ComboRow>,
         #[template_child]
@@ -111,6 +115,8 @@ mod imp {
         pub core_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
         pub advanced_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub advanced_expander_row: TemplateChild<adw::ExpanderRow>,
         #[template_child]
         pub apparmor_group: TemplateChild<adw::PreferencesGroup>,
         #[template_child]
@@ -189,6 +195,23 @@ impl LooseleafInstallDialog {
         dialog
     }
 
+    /// Creates an edit dialog initialized in the `Inspecting` progress stage while scanning
+    /// an already-installed application.
+    #[must_use]
+    pub fn new_inspecting_edit(app_name: &str) -> Self {
+        let dialog: Self = glib::Object::new();
+        let imp = dialog.imp();
+        dialog.set_title("Edit Application");
+        imp.header_title.set_title("Edit Application");
+        imp.submit_button.set_label("Save");
+        imp.inspecting_title_label
+            .set_text("Loading Application Details…");
+        dialog.set_stage(InstallDialogStage::Inspecting {
+            message: format!("Scanning {app_name}…"),
+        });
+        dialog
+    }
+
     /// Creates an install dialog initialized in the `Error` stage.
     #[must_use]
     pub fn new_error(title: &str, detail: &str) -> Self {
@@ -206,6 +229,16 @@ impl LooseleafInstallDialog {
         imp.did_submit.set(false);
         imp.did_cancel.set(false);
         *imp.form_state.borrow_mut() = Some(InstallFormState::from_draft(draft));
+        self.set_stage(InstallDialogStage::Configure);
+        self.sync_widgets_from_state();
+    }
+
+    /// Populates the configuration form from an installed-app edit draft and enters `Configure`.
+    pub fn apply_edit_draft(&self, draft: &EditInspectionDraft) {
+        let imp = self.imp();
+        imp.did_submit.set(false);
+        imp.did_cancel.set(false);
+        *imp.form_state.borrow_mut() = Some(InstallFormState::from_edit_draft(draft));
         self.set_stage(InstallDialogStage::Configure);
         self.sync_widgets_from_state();
     }
@@ -231,9 +264,13 @@ impl LooseleafInstallDialog {
                 let (verb, app_name) = imp.form_state.borrow().as_ref().map_or_else(
                     || ("Installing", "Application".to_owned()),
                     |state| {
-                        let verb = match state.target_mode {
-                            InstallTargetMode::UpdateExisting(_) => "Updating",
-                            InstallTargetMode::NewInstall => "Installing",
+                        let verb = if state.is_edit_mode() {
+                            "Saving"
+                        } else {
+                            match state.target_mode {
+                                InstallTargetMode::UpdateExisting(_) => "Updating",
+                                InstallTargetMode::NewInstall => "Installing",
+                            }
                         };
                         let trimmed = state.fields.app_name.trim();
                         let name = if trimmed.is_empty() {
@@ -271,8 +308,8 @@ impl LooseleafInstallDialog {
         self.revalidate_and_refresh();
     }
 
-    /// Registers a callback invoked with the validated [`InstallRequest`] on submit.
-    pub fn connect_submit<F: Fn(InstallRequest) + 'static>(&self, callback: F) {
+    /// Registers a callback invoked with the validated [`DialogSubmitRequest`] on submit.
+    pub fn connect_submit<F: Fn(DialogSubmitRequest) + 'static>(&self, callback: F) {
         *self.imp().on_submit.borrow_mut() = Some(Rc::new(callback));
     }
 
@@ -373,10 +410,14 @@ impl LooseleafInstallDialog {
             self,
             move |row| {
                 let mut updated_cli = None;
+                let mut updated_summary_title = None;
                 if !dialog.mutate_form_state(|state| {
                     state.set_app_name(row.text().to_string());
                     if state.cli_command_origin == CliCommandOrigin::AutoDerived {
                         updated_cli = Some(state.fields.cli_symlink_name.clone());
+                    }
+                    if state.is_edit_mode() {
+                        updated_summary_title = Some(state.summary_title().to_owned());
                     }
                 }) {
                     return;
@@ -385,12 +426,19 @@ impl LooseleafInstallDialog {
                 if let Some(cli_name) = updated_cli {
                     dialog.with_syncing_ui(|imp| imp.cli_command_row.set_text(&cli_name));
                 }
+                if let Some(title) = updated_summary_title {
+                    dialog.imp().source_name_label.set_text(&title);
+                }
 
                 dialog.refresh_cli_conflict();
                 dialog.refresh_apparmor_ui();
                 dialog.revalidate_and_refresh();
             }
         ));
+
+        self.connect_entry_row(&imp.description_row, true, |state, text| {
+            state.fields.comment = text;
+        });
 
         imp.executable_row.connect_selected_notify(glib::clone!(
             #[weak(rename_to = dialog)]
@@ -480,13 +528,13 @@ impl LooseleafInstallDialog {
         self.connect_entry_row(&imp.launch_args_row, true, |state, text| {
             state.fields.launch_arguments_text = text;
         });
-        self.connect_entry_row(&imp.categories_row, false, |state, text| {
+        self.connect_entry_row(&imp.categories_row, true, |state, text| {
             state.fields.categories_text = text;
         });
         self.connect_entry_row(&imp.mime_types_row, true, |state, text| {
             state.fields.mime_types_text = text;
         });
-        self.connect_entry_row(&imp.wm_class_row, false, |state, text| {
+        self.connect_entry_row(&imp.wm_class_row, true, |state, text| {
             state.fields.startup_wm_class = text;
         });
 
@@ -529,7 +577,10 @@ impl LooseleafInstallDialog {
             #[weak(rename_to = dialog)]
             self,
             move |row| {
-                dialog.mutate_form_state(|state| state.fields.run_in_terminal = row.is_active());
+                if dialog.mutate_form_state(|state| state.fields.run_in_terminal = row.is_active())
+                {
+                    dialog.revalidate_and_refresh();
+                }
             }
         ));
 
@@ -576,24 +627,18 @@ impl LooseleafInstallDialog {
 
         imp.is_syncing_ui.set(true);
 
-        imp.source_name_label.set_text(&state.source_display_name);
-        let meta_text = state.source_size_bytes.map_or_else(
-            || state.package_kind.display_label().to_owned(),
-            |bytes| {
-                format!(
-                    "{} · {}",
-                    state.package_kind.display_label(),
-                    format_byte_size(bytes)
-                )
-            },
-        );
-        imp.source_meta_label.set_text(&meta_text);
+        imp.source_name_label.set_text(state.summary_title());
+        imp.source_meta_label.set_text(&state.summary_meta());
 
         imp.name_row.set_text(&state.fields.app_name);
+        imp.description_row.set_text(&state.fields.comment);
+        imp.source_action_row
+            .set_visible(state.shows_source_action());
         imp.unpacked_switch_row
-            .set_visible(state.supports_unpacked_mode);
+            .set_visible(state.shows_unpacked_switch());
         imp.unpacked_switch_row
             .set_active(state.fields.appimage_mode.is_unpacked());
+        imp.advanced_expander_row.set_expanded(state.is_edit_mode());
 
         imp.launch_args_row
             .set_text(&state.fields.launch_arguments_text);
@@ -746,7 +791,7 @@ impl LooseleafInstallDialog {
         };
 
         imp.executable_row
-            .set_visible(state.package_kind.shows_executable_selector());
+            .set_visible(state.shows_executable_selector());
 
         let labels: Vec<&str> = if state.executable_candidates.is_empty() {
             vec!["No executable detected"]
@@ -787,12 +832,13 @@ impl LooseleafInstallDialog {
             return;
         };
 
-        let is_new_install = matches!(state.target_mode, InstallTargetMode::NewInstall);
+        let hide_existing_icon =
+            !state.is_edit_mode() && matches!(state.target_mode, InstallTargetMode::NewInstall);
         self.with_syncing_ui(|imp| {
             let mut first_toggle: Option<gtk4::ToggleButton> = None;
 
             for candidate in state.icon_candidates {
-                if is_new_install && candidate.id == EXISTING_ICON_ID {
+                if hide_existing_icon && candidate.id == EXISTING_ICON_ID {
                     continue;
                 }
 
@@ -840,6 +886,7 @@ impl LooseleafInstallDialog {
                             })
                         {
                             dialog.refresh_preview_icon();
+                            dialog.revalidate_and_refresh();
                         }
                     }
                 ));
@@ -973,13 +1020,24 @@ impl LooseleafInstallDialog {
         let imp = self.imp();
         let stage_allows_configure = matches!(*imp.stage.borrow(), InstallDialogStage::Configure);
 
-        let (target_mode, existing_match) = imp
-            .form_state
-            .borrow()
-            .as_ref()
-            .map_or((InstallTargetMode::NewInstall, None), |state| {
-                (state.target_mode.clone(), state.existing_match.clone())
-            });
+        let (is_edit_mode, target_mode, existing_match) = imp.form_state.borrow().as_ref().map_or(
+            (false, InstallTargetMode::NewInstall, None),
+            |state| {
+                (
+                    state.is_edit_mode(),
+                    state.target_mode.clone(),
+                    state.existing_match.clone(),
+                )
+            },
+        );
+
+        if is_edit_mode {
+            self.set_title("Edit Application");
+            imp.header_title.set_title("Edit Application");
+            imp.submit_button.set_label("Save");
+            imp.smart_match_banner.set_revealed(false);
+            return;
+        }
 
         match target_mode {
             InstallTargetMode::UpdateExisting(matched) => {
@@ -1047,12 +1105,10 @@ impl LooseleafInstallDialog {
             return;
         }
 
-        let updating_app_id = match &state.target_mode {
-            InstallTargetMode::UpdateExisting(matched) => Some(matched.app_id.as_str()),
-            InstallTargetMode::NewInstall => None,
-        };
+        let owner_app_id = state.cli_owner_app_id().map(str::to_owned);
 
-        state.cli_conflict_message = checker.and_then(|check| check(trimmed_cmd, updating_app_id));
+        state.cli_conflict_message =
+            checker.and_then(|check| check(trimmed_cmd, owner_app_id.as_deref()));
     }
 
     fn revalidate_and_refresh(&self) {
@@ -1065,14 +1121,17 @@ impl LooseleafInstallDialog {
             return;
         }
 
-        let (validation, notice_message) = {
+        let (validation, has_changes, notice_message) = {
             let guard = imp.form_state.borrow();
-            (
-                guard.as_ref().map(InstallFormState::validate),
-                guard
-                    .as_ref()
-                    .and_then(|state| state.fields.notice_message.clone()),
-            )
+            let validation = guard.as_ref().map(InstallFormState::validate_submission);
+            let has_changes = match (guard.as_ref(), &validation) {
+                (Some(state), Some(Ok(request))) => state.has_unsaved_edit_changes(request),
+                _ => false,
+            };
+            let notice = guard
+                .as_ref()
+                .and_then(|state| state.fields.notice_message.clone());
+            (validation, has_changes, notice)
         };
 
         imp.name_row.remove_css_class("error");
@@ -1088,7 +1147,7 @@ impl LooseleafInstallDialog {
 
         match validation {
             Some(Ok(_)) => {
-                imp.submit_button.set_sensitive(true);
+                imp.submit_button.set_sensitive(has_changes);
                 if let Some(notice) = notice_message {
                     imp.validation_banner.set_title(&notice);
                     imp.validation_banner.set_revealed(true);
@@ -1177,6 +1236,7 @@ impl LooseleafInstallDialog {
                     }
                     dialog.rebuild_icon_tiles();
                     dialog.refresh_preview_icon();
+                    dialog.revalidate_and_refresh();
                 }
             ),
         );
@@ -1247,12 +1307,19 @@ impl LooseleafInstallDialog {
             return;
         }
 
-        let validation = {
+        let submission = {
             let guard = self.imp().form_state.borrow();
-            guard.as_ref().map(InstallFormState::validate)
+            guard.as_ref().and_then(|state| {
+                let result = state.validate_submission();
+                match result {
+                    Ok(request) if state.has_unsaved_edit_changes(&request) => Some(Ok(request)),
+                    Ok(_) => None,
+                    Err(issues) => Some(Err(issues)),
+                }
+            })
         };
 
-        match validation {
+        match submission {
             Some(Ok(request)) => {
                 let callback = self.imp().on_submit.borrow().clone();
                 if let Some(cb) = callback {

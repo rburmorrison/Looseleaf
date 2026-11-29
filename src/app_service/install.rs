@@ -255,7 +255,8 @@ pub fn execute_install(
     });
 
     // Snapshot icon before staging moves any directory payload.
-    let staged_icon_path = snapshot_selected_icon(paths, request, staging_dir, update_manifest)?;
+    let staged_icon_path =
+        snapshot_icon_source(paths, &request.selected_icon, staging_dir, update_manifest)?;
 
     if tx.commit_dir.exists() {
         remove_any_path(&tx.commit_dir)?;
@@ -314,12 +315,7 @@ pub fn execute_install(
         return Err(err);
     }
 
-    commit_desktop_and_cli(
-        &mut tx,
-        request,
-        &manifest.launch,
-        icon_file_name.as_deref(),
-    )?;
+    commit_desktop_and_cli(&mut tx, &manifest)?;
 
     let warning = finalize_post_commit_steps(
         paths,
@@ -408,17 +404,17 @@ fn resolve_target_app_id(
     }
 }
 
-fn snapshot_selected_icon(
+pub(crate) fn snapshot_icon_source(
     paths: &LooseleafPaths,
-    request: &InstallRequest,
+    selected_icon: &IconSource,
     staging_dir: &Path,
-    update_manifest: Option<&AppManifest>,
+    existing_manifest: Option<&AppManifest>,
 ) -> Result<Option<PathBuf>, LooseleafError> {
-    let IconSource::File(path) = &request.selected_icon else {
+    let IconSource::File(path) = selected_icon else {
         return Ok(None);
     };
 
-    if let Some(manifest) = update_manifest
+    if let Some(manifest) = existing_manifest
         && let Some(existing_name) = &manifest.desktop.icon_file_name
         && let Some(managed_path) = resolve_managed_icon_path(paths, existing_name)
         && fs::canonicalize(path).ok().as_ref() == Some(&managed_path)
@@ -614,7 +610,7 @@ fn stage_single_file_payload(
     })
 }
 
-fn resolve_payload_executable(
+pub(crate) fn resolve_payload_executable(
     commit_payload: &Path,
     original_browse_root: &Path,
     executable_override: Option<&str>,
@@ -664,7 +660,7 @@ fn resolve_payload_executable(
     Ok(safe_rel.to_string_lossy().into_owned())
 }
 
-fn install_or_clear_icon(
+pub(crate) fn install_or_clear_icon(
     paths: &LooseleafPaths,
     app_id: &AppId,
     staged_icon_path: Option<&Path>,
@@ -810,60 +806,69 @@ fn apply_opt_in_apparmor_profile(
     }
 }
 
-fn commit_desktop_and_cli(
-    tx: &mut CommitTransaction<'_>,
-    request: &InstallRequest,
-    launch_config: &LaunchConfig,
-    icon_file_name: Option<&str>,
+pub(crate) fn write_desktop_entry_for_manifest(
+    paths: &LooseleafPaths,
+    app_id: &AppId,
+    final_app_dir: &Path,
+    manifest: &AppManifest,
 ) -> Result<(), LooseleafError> {
-    let exec_abs = tx.final_app_dir.join(&launch_config.executable_relpath);
-    let working_dir_abs = if launch_config.working_dir_relpath == "." {
-        tx.final_app_dir.clone()
+    let exec_abs = final_app_dir.join(&manifest.launch.executable_relpath);
+    let working_dir_abs = if manifest.launch.working_dir_relpath == "." {
+        final_app_dir.to_path_buf()
     } else {
-        tx.final_app_dir.join(&launch_config.working_dir_relpath)
+        final_app_dir.join(&manifest.launch.working_dir_relpath)
     };
-    let icon_value = icon_file_name.map_or_else(
+    let icon_value = manifest.desktop.icon_file_name.as_deref().map_or_else(
         || "application-x-executable".to_owned(),
-        |file| tx.paths.icons_dir.join(file).to_string_lossy().into_owned(),
+        |file| paths.icons_dir.join(file).to_string_lossy().into_owned(),
     );
 
     let desktop_spec = DesktopEntrySpec {
-        app_id: tx.app_id.clone(),
-        name: request.app_name.clone(),
-        comment: request.comment.trim().to_owned(),
+        app_id: app_id.clone(),
+        name: manifest.name.clone(),
+        comment: manifest.desktop.comment.clone().unwrap_or_default(),
         executable_abs_path: exec_abs.to_string_lossy().into_owned(),
         working_dir_abs_path: working_dir_abs.to_string_lossy().into_owned(),
-        arguments: launch_config.arguments.clone(),
-        env: launch_config.env.clone(),
+        arguments: manifest.launch.arguments.clone(),
+        env: manifest.launch.env.clone(),
         icon_value,
-        terminal: launch_config.terminal,
-        categories: request.categories.clone(),
-        startup_wm_class: request.startup_wm_class.clone(),
-        mime_types: request.mime_types.clone(),
+        terminal: manifest.launch.terminal,
+        categories: manifest.desktop.categories.clone(),
+        startup_wm_class: manifest.desktop.startup_wm_class.clone(),
+        mime_types: manifest.desktop.mime_types.clone(),
     };
 
-    let desktop_file_name = LooseleafPaths::desktop_file_name(tx.app_id);
+    let desktop_file_name = LooseleafPaths::desktop_file_name(app_id);
     write_desktop_entry_atomic(
-        tx.paths,
+        paths,
         &desktop_file_name,
         &render_desktop_entry(&desktop_spec),
     )?;
+    Ok(())
+}
 
+fn commit_desktop_and_cli(
+    tx: &mut CommitTransaction<'_>,
+    manifest: &AppManifest,
+) -> Result<(), LooseleafError> {
+    write_desktop_entry_for_manifest(tx.paths, tx.app_id, &tx.final_app_dir, manifest)?;
+
+    let exec_abs = tx.final_app_dir.join(&manifest.launch.executable_relpath);
     if let Some(prev_cmd) = tx
         .previous_manifest
         .and_then(|m| m.desktop.cli_symlink_name.as_deref())
-        && request.cli_symlink_name.as_deref() != Some(prev_cmd)
+        && manifest.desktop.cli_symlink_name.as_deref() != Some(prev_cmd)
     {
         remove_cli_exposure_if_owned(tx.paths, tx.app_id, prev_cmd)?;
         tx.removed_prev_cli = Some(prev_cmd.to_owned());
     }
 
-    if let Some(cmd) = &request.cli_symlink_name {
+    if let Some(cmd) = &manifest.desktop.cli_symlink_name {
         let had_same_cmd = tx
             .previous_manifest
             .and_then(|m| m.desktop.cli_symlink_name.as_deref())
             == Some(cmd.as_str());
-        install_cli_exposure(tx.paths, tx.app_id, cmd, &exec_abs, launch_config)?;
+        install_cli_exposure(tx.paths, tx.app_id, cmd, &exec_abs, &manifest.launch)?;
         if !had_same_cmd {
             tx.new_cli_command = Some(cmd.clone());
         }
@@ -892,7 +897,7 @@ fn apply_post_install_source_action(
     None
 }
 
-fn current_utc_timestamp() -> String {
+pub(crate) fn current_utc_timestamp() -> String {
     let now = Timestamp::now();
     now.round(Unit::Second)
         .map_or_else(|_| now.to_string(), |rounded| rounded.to_string())

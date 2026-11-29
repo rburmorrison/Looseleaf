@@ -32,6 +32,12 @@
           <object class="AdwToolbarView">
             <child type="top">
               <object class="AdwHeaderBar">
+                <child type="start">
+                  <object class="GtkButton" id="inspector_edit_button">
+                    <property name="icon-name">document-edit-symbolic</property>
+                    <property name="tooltip-text">Edit Details</property>
+                  </object>
+                </child>
                 <property name="title-widget">
                   <object class="AdwWindowTitle" id="inspector_title">
                     <property name="title">App Details</property>

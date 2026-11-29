@@ -12,19 +12,23 @@ use crate::app_service::apparmor::{
     inspect_installed_app_apparmor, launch_installed_app,
     remove_apparmor_profile_for_installed_app,
 };
+use crate::app_service::edit::{execute_edit, inspect_installed_app_for_edit};
 use crate::app_service::inspect::{inspect_package, inspect_package_for_update};
 use crate::app_service::install::execute_install;
 use crate::app_service::uninstall::{UninstallPlan, build_uninstall_plan, execute_uninstall};
 use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::core::heuristics::path_display_name;
-use crate::core::types::{AppId, AppManifest, ManifestPackageKind};
+use crate::core::types::{AppId, AppManifest};
 use crate::extract::CancelToken;
 use crate::platform::cli::ensure_cli_target_available;
 use crate::platform::desktop::resolve_managed_icon_path;
 use crate::platform::fs_ops::remove_any_path;
 use crate::platform::paths::LooseleafPaths;
 use crate::platform::store::load_all_manifests;
-use crate::ui::install_model::{InstallDialogStage, InstallRequest, format_byte_size};
+use crate::ui::install_model::{
+    DialogSubmitRequest, EditAppRequest, InstallDialogStage, InstallRequest, format_byte_size,
+    manifest_package_kind_label,
+};
 use crate::ui::{
     LibraryViewState, LooseleafInstallDialog, WorkerEvent, build_file_filter,
     connect_apparmor_preview_buttons, on_clicked, set_image_from_path_or_fallback, show_toast,
@@ -47,6 +51,11 @@ const ARCHIVE_PATTERNS: &[&str] = &[
 struct ActiveInstallSession {
     staging_dir: PathBuf,
     existing_manifest: Option<AppManifest>,
+}
+
+struct ActiveEditSession {
+    staging_dir: PathBuf,
+    existing_manifest: AppManifest,
 }
 
 struct UpdateChooserTarget {
@@ -90,6 +99,8 @@ mod imp {
         pub library_list_box: TemplateChild<gtk4::ListBox>,
         #[template_child]
         pub search_empty_page: TemplateChild<adw::StatusPage>,
+        #[template_child]
+        pub inspector_edit_button: TemplateChild<gtk4::Button>,
         #[template_child]
         pub inspector_title: TemplateChild<adw::WindowTitle>,
         #[template_child]
@@ -279,6 +290,11 @@ impl LooseleafWindow {
             }
         ));
 
+        on_clicked(
+            &imp.inspector_edit_button,
+            self,
+            Self::open_edit_dialog_for_selected_app,
+        );
         on_clicked(&imp.inspector_close_button, self, Self::close_inspector);
         on_clicked(
             &imp.inspector_launch_button,
@@ -462,6 +478,7 @@ impl LooseleafWindow {
             .set_sensitive(!uninstalling_selected);
         imp.inspector_open_folder_button
             .set_sensitive(!uninstalling_selected);
+        imp.inspector_edit_button.set_sensitive(!mutation_busy);
         imp.inspector_update_split_button
             .set_sensitive(!mutation_busy);
         imp.inspector_uninstall_button.set_sensitive(!mutation_busy);
@@ -843,7 +860,10 @@ impl LooseleafWindow {
             cancel_token,
             #[strong]
             active_session,
-            move |request| {
+            move |submission| {
+                let DialogSubmitRequest::Install(request) = submission else {
+                    return;
+                };
                 let Some(session) = active_session.borrow_mut().take() else {
                     dialog.set_stage(InstallDialogStage::Error {
                         title: "Installation Failed".to_owned(),
@@ -854,7 +874,73 @@ impl LooseleafWindow {
 
                 let install_cancel = CancelToken::new();
                 *cancel_token.borrow_mut() = install_cancel.clone();
-                spawn_install_worker(&window, &dialog, &paths, request, session, &install_cancel);
+                spawn_install_worker(&window, &dialog, &paths, *request, session, &install_cancel);
+            }
+        ));
+
+        dialog.present(Some(self));
+    }
+
+    fn open_edit_dialog_for_selected_app(&self) {
+        if self.is_selected_app_mutation_busy() {
+            return;
+        }
+        let Some((paths, manifest)) = self.selected_app_context() else {
+            return;
+        };
+
+        let dialog = LooseleafInstallDialog::new_inspecting_edit(&manifest.name);
+        let cancel_token = Rc::new(RefCell::new(CancelToken::new()));
+        let active_session: Rc<RefCell<Option<ActiveEditSession>>> = Rc::new(RefCell::new(None));
+
+        let check_paths = paths.clone();
+        dialog.set_cli_conflict_checker(move |command_name, owner_app_id| {
+            ensure_cli_target_available(&check_paths, owner_app_id, command_name)
+                .err()
+                .map(|err| err.to_string())
+        });
+
+        dialog.connect_cancel(glib::clone!(
+            #[strong]
+            cancel_token,
+            #[strong]
+            active_session,
+            move || {
+                cancel_token.borrow().cancel();
+                if let Some(session) = active_session.borrow_mut().take() {
+                    let _ = remove_any_path(&session.staging_dir);
+                }
+            }
+        ));
+
+        spawn_edit_inspect_worker(
+            &dialog,
+            &paths,
+            manifest.app_id,
+            &cancel_token,
+            &active_session,
+        );
+
+        dialog.connect_submit(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[weak]
+            dialog,
+            #[strong]
+            active_session,
+            move |submission| {
+                let DialogSubmitRequest::Edit(request) = submission else {
+                    return;
+                };
+                let Some(session) = active_session.borrow_mut().take() else {
+                    dialog.set_stage(InstallDialogStage::Error {
+                        title: "Failed to Save Changes".to_owned(),
+                        detail: "Application edit session is no longer available.".to_owned(),
+                    });
+                    return;
+                };
+
+                spawn_edit_save_worker(&window, &dialog, &paths, *request, session);
             }
         ));
 
@@ -1206,6 +1292,126 @@ fn spawn_install_worker(
     );
 }
 
+fn spawn_edit_inspect_worker(
+    dialog: &LooseleafInstallDialog,
+    paths: &LooseleafPaths,
+    app_id: String,
+    cancel_token: &Rc<RefCell<CancelToken>>,
+    active_session: &Rc<RefCell<Option<ActiveEditSession>>>,
+) {
+    let worker_paths = paths.clone();
+    let worker_cancel = cancel_token.borrow().clone();
+    let dialog_weak = dialog.downgrade();
+    let cancel_token = Rc::clone(cancel_token);
+    let active_session = Rc::clone(active_session);
+
+    spawn_worker(
+        move |report| {
+            let result = inspect_installed_app_for_edit(
+                &worker_paths,
+                &app_id,
+                &worker_cancel,
+                &|message| {
+                    report(message.to_owned());
+                },
+            );
+            Box::new(result)
+        },
+        move |event| {
+            let Some(dialog) = dialog_weak.upgrade() else {
+                if let WorkerEvent::Finished(boxed) = event
+                    && let Ok(staged) = *boxed
+                {
+                    let _ = remove_any_path(&staged.staging_dir);
+                }
+                return;
+            };
+            match event {
+                WorkerEvent::Progress(message) => {
+                    if !cancel_token.borrow().is_cancelled() {
+                        dialog.set_stage(InstallDialogStage::Inspecting { message });
+                    }
+                }
+                WorkerEvent::Finished(boxed) => match *boxed {
+                    Ok(staged) => {
+                        if cancel_token.borrow().is_cancelled() {
+                            let _ = remove_any_path(&staged.staging_dir);
+                        } else {
+                            *active_session.borrow_mut() = Some(ActiveEditSession {
+                                staging_dir: staged.staging_dir,
+                                existing_manifest: staged.existing_manifest,
+                            });
+                            dialog.apply_edit_draft(&staged.draft);
+                        }
+                    }
+                    Err(LooseleafError::Cancelled) => {}
+                    Err(error) => {
+                        if !cancel_token.borrow().is_cancelled() {
+                            dialog.set_stage(InstallDialogStage::Error {
+                                title: "Cannot Load Application Details".to_owned(),
+                                detail: error.to_string(),
+                            });
+                        }
+                    }
+                },
+            }
+        },
+    );
+}
+
+fn spawn_edit_save_worker(
+    window: &LooseleafWindow,
+    dialog: &LooseleafInstallDialog,
+    paths: &LooseleafPaths,
+    request: EditAppRequest,
+    session: ActiveEditSession,
+) {
+    dialog.set_stage(InstallDialogStage::Installing {
+        message: "Saving application changes…".to_owned(),
+        fraction: None,
+    });
+
+    let worker_paths = paths.clone();
+    let window_weak = window.downgrade();
+    let dialog_weak = dialog.downgrade();
+
+    spawn_oneshot(
+        move || {
+            execute_edit(
+                &worker_paths,
+                &request,
+                &session.staging_dir,
+                &session.existing_manifest,
+            )
+        },
+        move |result| {
+            let Some(dialog) = dialog_weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(outcome) => {
+                    dialog.mark_submitted();
+                    dialog.close();
+                    if let Some(window) = window_weak.upgrade() {
+                        window.reload_library();
+                        let toast = match outcome.warning {
+                            Some(warn) => format!("Saved {}. {warn}", outcome.app_name),
+                            None => format!("Saved {}", outcome.app_name),
+                        };
+                        window.show_toast(&toast);
+                    }
+                }
+                Err(error) => {
+                    dialog.set_stage(InstallDialogStage::Error {
+                        title: "Failed to Save Changes".to_owned(),
+                        detail: error.to_string(),
+                    });
+                }
+            }
+        },
+    );
+}
+
 fn build_uninstall_alert_dialog(plan: &UninstallPlan) -> adw::AlertDialog {
     let body = if plan.requires_apparmor_removal {
         "Looseleaf will ask for administrator authentication to remove the AppArmor profile and permanently delete the managed files listed below. Application data in your home config and cache folders will not be touched."
@@ -1256,13 +1462,11 @@ fn display_path_with_tilde(path: &Path) -> String {
 }
 
 fn format_app_meta(manifest: &AppManifest) -> String {
-    let kind = match manifest.package_kind {
-        ManifestPackageKind::AppImage => "AppImage",
-        ManifestPackageKind::AppImageUnpacked => "AppImage (Unpacked)",
-        ManifestPackageKind::Directory => "Directory",
-        ManifestPackageKind::Binary => "Executable",
-    };
-    format!("{kind} · {}", format_byte_size(manifest.size_bytes))
+    format!(
+        "{} · {}",
+        manifest_package_kind_label(manifest.package_kind),
+        format_byte_size(manifest.size_bytes)
+    )
 }
 
 fn apply_manifest_icon(image: &gtk4::Image, paths: &LooseleafPaths, manifest: &AppManifest) {

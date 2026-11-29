@@ -14,6 +14,9 @@ use zip::write::SimpleFileOptions;
 
 use looseleaf::LooseleafError;
 use looseleaf::app_service::apparmor::{inspect_installed_app_apparmor, launch_installed_app};
+use looseleaf::app_service::edit::{
+    EditOutcome, StagedEditInspection, execute_edit, inspect_installed_app_for_edit,
+};
 use looseleaf::app_service::inspect::{
     StagedInspection, inspect_package, inspect_package_for_update,
 };
@@ -32,8 +35,9 @@ use looseleaf::platform::cli::{inspect_cli_target, install_cli_exposure};
 use looseleaf::platform::paths::LooseleafPaths;
 use looseleaf::platform::store::{load_all_manifests, write_manifest_atomic};
 use looseleaf::ui::install_model::{
-    AppImagePayloadMode, EXISTING_ICON_ID, EnvironmentVariableEntry, InstallFormState,
-    InstallPackageKind, InstallRequest, InstallTargetMode, SourceFileAction, UpdateTargetOrigin,
+    AppImagePayloadMode, EXISTING_ICON_ID, EnvironmentVariableEntry, FALLBACK_ICON_ID,
+    InstallFormState, InstallPackageKind, InstallRequest, InstallTargetMode, SourceFileAction,
+    UpdateTargetOrigin,
 };
 
 struct TestEnv {
@@ -85,6 +89,27 @@ impl TestEnv {
         configure(&mut form);
         let request = form.validate().expect("Form should validate");
         self.install(&request, &staged)
+    }
+
+    fn inspect_for_edit(&self, app_id: &str) -> Result<StagedEditInspection, LooseleafError> {
+        inspect_installed_app_for_edit(&self.paths, app_id, &self.cancel, &|_| {})
+    }
+
+    fn edit_with(
+        &self,
+        app_id: &str,
+        configure: impl FnOnce(&mut InstallFormState),
+    ) -> Result<EditOutcome, LooseleafError> {
+        let staged = self.inspect_for_edit(app_id)?;
+        let mut form = InstallFormState::from_edit_draft(&staged.draft);
+        configure(&mut form);
+        let request = form.validate_edit().expect("Edit form should validate");
+        execute_edit(
+            &self.paths,
+            &request,
+            &staged.staging_dir,
+            &staged.existing_manifest,
+        )
     }
 
     fn install_default(&self, source: &Path) -> InstallOutcome {
@@ -350,7 +375,7 @@ fn electron_tar_gz_installs_with_asar_icon_executable_detection_and_cli_wrapper(
         .expect("Inspect Electron tarball");
     assert_eq!(staged.draft.package_kind, InstallPackageKind::Archive);
     assert_eq!(staged.draft.detected_preset.app_name, "Antigravity");
-    assert_eq!(staged.draft.comment, "Agentic Desktop IDE");
+    assert_eq!(staged.draft.detected_preset.comment, "Agentic Desktop IDE");
     assert_eq!(staged.draft.detected_preset.startup_wm_class, "antigravity");
     assert_eq!(
         staged.draft.detected_preset.selected_executable.as_deref(),
@@ -1521,4 +1546,454 @@ fn uninstall_removes_only_owned_artifacts_and_preserves_other_apps_and_user_data
     assert!(env.cli_file("app-two-cli").symlink_metadata().is_ok());
     assert!(foreign_cli.is_file());
     assert!(user_config_file.is_file());
+}
+
+#[test]
+fn edit_directory_app_updates_metadata_icon_executable_and_cli_without_touching_payload() {
+    let env = TestEnv::new();
+    let pkg_dir = env.root.join("StudioApp-1.0");
+    write_exec(&pkg_dir.join("bin/studio"), build_minimal_elf64_exec());
+    write_exec(&pkg_dir.join("bin/studio-alt"), "#!/bin/sh\necho alt\n");
+    fs::write(pkg_dir.join("studio.png"), build_fake_png(128, 128, 7)).expect("Write icon 1");
+    fs::write(pkg_dir.join("alt.png"), build_fake_png(64, 64, 9)).expect("Write icon 2");
+    fs::write(pkg_dir.join("payload-marker.txt"), "untouched").expect("Write marker");
+
+    let installed = env
+        .install_with(&pkg_dir, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+            f.fields.comment = "Original comment".to_owned();
+            f.set_cli_symlink_name("studio-cli".to_owned());
+        })
+        .expect("Install StudioApp");
+    let before = env.read_manifest(&installed.app_id);
+    assert!(
+        env.cli_file("studio-cli")
+            .symlink_metadata()
+            .expect("Initial CLI symlink")
+            .file_type()
+            .is_symlink()
+    );
+
+    // Edit all metadata fields, switch executable, pick custom icon, and rename CLI with wrapper args/env.
+    let custom_icon = env.root.join("custom-studio.png");
+    let custom_icon_bytes = build_fake_png(256, 256, 42);
+    fs::write(&custom_icon, &custom_icon_bytes).expect("Write custom icon");
+
+    let staged = env
+        .inspect_for_edit(&installed.app_id)
+        .expect("Inspect installed directory app for edit");
+    assert_eq!(
+        staged.draft.initial_preset.selected_icon_id,
+        EXISTING_ICON_ID
+    );
+    assert!(
+        staged
+            .draft
+            .executable_candidates
+            .iter()
+            .any(|c| c.relative_path == "bin/studio-alt")
+    );
+    assert!(staged.draft.icon_candidates.len() >= 3);
+
+    let mut form = InstallFormState::from_edit_draft(&staged.draft);
+    form.set_app_name("Studio Pro".to_owned());
+    form.fields.comment = "Custom edited description".to_owned();
+    form.set_custom_icon(custom_icon);
+    form.fields.selected_executable = Some("bin/studio-alt".to_owned());
+    form.fields.launch_arguments_text = "--ozone-platform=wayland --verbose".to_owned();
+    form.fields.environment_variables = vec![EnvironmentVariableEntry {
+        key: "STUDIO_MODE".to_owned(),
+        value: "pro".to_owned(),
+    }];
+    form.fields.categories_text = "Development;AudioVideo;".to_owned();
+    form.fields.mime_types_text = "text/plain; x-scheme-handler/studio".to_owned();
+    form.fields.startup_wm_class = "StudioPro".to_owned();
+    form.fields.run_in_terminal = true;
+    form.set_cli_symlink_name("studio-pro".to_owned());
+
+    let request = form.validate_edit().expect("Edited form validates");
+    let outcome = execute_edit(
+        &env.paths,
+        &request,
+        &staged.staging_dir,
+        &staged.existing_manifest,
+    )
+    .expect("Edit should succeed");
+    assert_eq!(outcome.app_id, installed.app_id);
+    assert_eq!(outcome.app_name, "Studio Pro");
+    assert!(outcome.warning.is_none());
+    assert!(
+        !staged.staging_dir.exists(),
+        "Staging dir must be cleaned up"
+    );
+
+    assert_studio_pro_artifacts(&env, &before, &installed.app_id, &custom_icon_bytes);
+}
+
+fn assert_studio_pro_artifacts(
+    env: &TestEnv,
+    before: &AppManifest,
+    app_id: &str,
+    custom_icon_bytes: &[u8],
+) {
+    let after = env.read_manifest(app_id);
+    assert_eq!(after.app_id, before.app_id);
+    assert_eq!(after.installed_at, before.installed_at);
+    assert_eq!(after.source_origin_name, before.source_origin_name);
+    assert_eq!(after.size_bytes, before.size_bytes);
+    assert_eq!(after.package_kind, ManifestPackageKind::Directory);
+    assert_eq!(after.name, "Studio Pro");
+    assert_eq!(
+        after.desktop.comment.as_deref(),
+        Some("Custom edited description")
+    );
+    assert_eq!(after.launch.executable_relpath, "payload/bin/studio-alt");
+    assert_eq!(
+        after.launch.arguments,
+        vec!["--ozone-platform=wayland", "--verbose"]
+    );
+    assert_eq!(
+        after.launch.env.get("STUDIO_MODE").map(String::as_str),
+        Some("pro")
+    );
+    assert!(after.launch.terminal);
+    assert_eq!(after.desktop.categories, vec!["Development", "AudioVideo"]);
+    assert_eq!(
+        after.desktop.mime_types,
+        vec!["text/plain", "x-scheme-handler/studio"]
+    );
+    assert_eq!(after.desktop.startup_wm_class.as_deref(), Some("StudioPro"));
+    assert_eq!(
+        after.desktop.cli_symlink_name.as_deref(),
+        Some("studio-pro")
+    );
+    let icon_name = after.desktop.icon_file_name.as_deref().expect("Icon name");
+    assert_eq!(
+        fs::read(env.icon_file(icon_name)).expect("Read updated icon"),
+        custom_icon_bytes
+    );
+
+    assert_eq!(
+        fs::read_to_string(env.app_file(&format!("{app_id}/payload/payload-marker.txt")))
+            .expect("Read payload marker"),
+        "untouched"
+    );
+
+    let desktop = env.read_desktop(app_id);
+    assert!(desktop.contains("Name=Studio Pro\n"));
+    assert!(desktop.contains("Comment=Custom edited description\n"));
+    assert!(desktop.contains("STUDIO_MODE=pro"));
+    assert!(desktop.contains("payload/bin/studio-alt"));
+    assert!(desktop.contains("--ozone-platform=wayland --verbose"));
+    assert!(desktop.contains("Terminal=true\n"));
+    assert!(desktop.contains("Categories=Development;AudioVideo;\n"));
+    assert!(desktop.contains("StartupWMClass=StudioPro\n"));
+    assert!(desktop.contains("MimeType=text/plain;x-scheme-handler/studio;\n"));
+
+    assert!(env.cli_file("studio-cli").symlink_metadata().is_err());
+    let wrapper_text = fs::read_to_string(env.cli_file("studio-pro")).expect("Read CLI wrapper");
+    assert_eq!(parse_wrapper_owner(&wrapper_text).as_deref(), Some(app_id));
+    assert!(wrapper_text.contains("STUDIO_MODE"));
+    assert!(wrapper_text.contains("payload/bin/studio-alt"));
+}
+
+#[test]
+fn edit_can_clear_icon_description_and_cli_exposure() {
+    let env = TestEnv::new();
+    let pkg_dir = env.root.join("ClearApp-1.0");
+    write_exec(&pkg_dir.join("clearapp"), build_minimal_elf64_exec());
+    fs::write(pkg_dir.join("clearapp.png"), build_fake_png(64, 64, 3)).expect("Write icon");
+
+    let installed = env
+        .install_with(&pkg_dir, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+            f.fields.comment = "Temporary description".to_owned();
+            f.set_cli_symlink_name("clear-cli".to_owned());
+        })
+        .expect("Install ClearApp");
+
+    env.edit_with(&installed.app_id, |f| {
+        f.fields.selected_icon_id = FALLBACK_ICON_ID.to_owned();
+        f.fields.cli_symlink_enabled = false;
+        f.fields.comment.clear();
+    })
+    .expect("Clear edit should succeed");
+
+    let cleared = env.read_manifest(&installed.app_id);
+    assert!(cleared.desktop.icon_file_name.is_none());
+    assert!(cleared.desktop.cli_symlink_name.is_none());
+    assert!(cleared.desktop.comment.is_none());
+    assert!(env.cli_file("clear-cli").symlink_metadata().is_err());
+    let cleared_desktop = env.read_desktop(&installed.app_id);
+    assert!(cleared_desktop.contains("Icon=application-x-executable\n"));
+    assert!(cleared_desktop.contains("Comment=Managed by Looseleaf\n"));
+}
+
+fn create_notes_type2_appimage(path: &Path, bundled_icon: &[u8]) {
+    write_type2_appimage(
+        path,
+        &[
+            SquashEntry::File("AppRun", b"#!/bin/sh\necho appimage\n", 0o755),
+            SquashEntry::File(
+                "notes.desktop",
+                b"[Desktop Entry]\nType=Application\nName=Notes\nIcon=notes\n",
+                0o644,
+            ),
+            SquashEntry::File("notes.png", bundled_icon, 0o644),
+            SquashEntry::Dir("bin"),
+            SquashEntry::File("bin/notes-bin", &build_minimal_elf64_exec(), 0o755),
+        ],
+    );
+}
+
+#[test]
+fn edit_single_file_appimage_discovers_bundled_icons_and_preserves_payload() {
+    let env = TestEnv::new();
+    let appimage_path = env.root.join("Notes-1.0.AppImage");
+    let bundled_icon = build_fake_png(128, 128, 33);
+    create_notes_type2_appimage(&appimage_path, &bundled_icon);
+
+    let single_ai = env
+        .install_with(&appimage_path, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+            f.fields.selected_icon_id = FALLBACK_ICON_ID.to_owned();
+        })
+        .expect("Install single-file AppImage");
+
+    let staged_ai = env
+        .inspect_for_edit(&single_ai.app_id)
+        .expect("Inspect installed AppImage for edit");
+    assert_eq!(
+        staged_ai.draft.initial_preset.selected_icon_id,
+        FALLBACK_ICON_ID
+    );
+    let discovered_icon_id = staged_ai
+        .draft
+        .icon_candidates
+        .iter()
+        .find(|c| c.id.starts_with("discovered-"))
+        .expect("Type 2 AppImage should expose bundled SquashFS icon during edit")
+        .id
+        .clone();
+
+    let mut ai_form = InstallFormState::from_edit_draft(&staged_ai.draft);
+    assert!(!ai_form.shows_executable_selector());
+    ai_form.fields.selected_icon_id = discovered_icon_id;
+    ai_form.fields.comment = "Fast markdown notes".to_owned();
+    let ai_req = ai_form.validate_edit().expect("AppImage edit validates");
+    execute_edit(
+        &env.paths,
+        &ai_req,
+        &staged_ai.staging_dir,
+        &staged_ai.existing_manifest,
+    )
+    .expect("Single-file AppImage edit succeeds");
+
+    let updated_ai = env.read_manifest(&single_ai.app_id);
+    assert_eq!(updated_ai.package_kind, ManifestPackageKind::AppImage);
+    assert_eq!(
+        updated_ai.launch.executable_relpath,
+        staged_ai.existing_manifest.launch.executable_relpath
+    );
+    assert_eq!(
+        updated_ai.desktop.comment.as_deref(),
+        Some("Fast markdown notes")
+    );
+    let icon_name = updated_ai
+        .desktop
+        .icon_file_name
+        .as_deref()
+        .expect("Bundled icon should now be installed");
+    assert_eq!(
+        fs::read(env.icon_file(icon_name)).expect("Read installed bundled icon"),
+        bundled_icon
+    );
+}
+
+#[test]
+fn edit_unpacked_appimage_and_binary_respect_executable_rules() {
+    let env = TestEnv::new();
+    let appimage_path = env.root.join("Notes-1.0.AppImage");
+    let bundled_icon = build_fake_png(128, 128, 33);
+    create_notes_type2_appimage(&appimage_path, &bundled_icon);
+
+    let unpacked_ai = env
+        .install_with(&appimage_path, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+            f.fields.appimage_mode = AppImagePayloadMode::Unpacked;
+        })
+        .expect("Install unpacked AppImage");
+
+    let staged_unpacked = env
+        .inspect_for_edit(&unpacked_ai.app_id)
+        .expect("Inspect unpacked AppImage for edit");
+    assert_eq!(
+        staged_unpacked
+            .draft
+            .initial_preset
+            .selected_executable
+            .as_deref(),
+        Some("AppRun")
+    );
+    assert!(
+        staged_unpacked
+            .draft
+            .executable_candidates
+            .iter()
+            .any(|c| c.relative_path == "bin/notes-bin")
+    );
+
+    let mut unpacked_form = InstallFormState::from_edit_draft(&staged_unpacked.draft);
+    assert!(unpacked_form.shows_executable_selector());
+    unpacked_form.fields.selected_executable = Some("bin/notes-bin".to_owned());
+    let unpacked_req = unpacked_form
+        .validate_edit()
+        .expect("Unpacked edit validates");
+    execute_edit(
+        &env.paths,
+        &unpacked_req,
+        &staged_unpacked.staging_dir,
+        &staged_unpacked.existing_manifest,
+    )
+    .expect("Unpacked AppImage edit succeeds");
+
+    let updated_unpacked = env.read_manifest(&unpacked_ai.app_id);
+    assert_eq!(
+        updated_unpacked.package_kind,
+        ManifestPackageKind::AppImageUnpacked
+    );
+    assert_eq!(
+        updated_unpacked.launch.executable_relpath,
+        "payload/bin/notes-bin"
+    );
+
+    // Standalone binary supports metadata and CLI edits while preserving payload.
+    let bin_path = env.root.join("mytool");
+    write_exec(&bin_path, build_minimal_elf64_exec());
+    let binary = env
+        .install_with(&bin_path, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+        })
+        .expect("Install standalone binary");
+
+    env.edit_with(&binary.app_id, |f| {
+        assert!(!f.shows_executable_selector());
+        f.set_app_name("My Tool Renamed".to_owned());
+        f.fields.launch_arguments_text = "--color=always".to_owned();
+    })
+    .expect("Binary edit succeeds");
+
+    let updated_bin = env.read_manifest(&binary.app_id);
+    assert_eq!(updated_bin.name, "My Tool Renamed");
+    assert_eq!(updated_bin.launch.executable_relpath, "payload/mytool");
+    assert_eq!(updated_bin.launch.arguments, vec!["--color=always"]);
+}
+
+#[test]
+fn edit_rolls_back_cleanly_on_cli_conflict_and_recovers_missing_executable_and_preserves_description_on_update()
+ {
+    let env = TestEnv::new();
+    let pkg_dir = env.root.join("DeskApp-1.0");
+    write_exec(&pkg_dir.join("desk-old"), build_minimal_elf64_exec());
+    write_exec(&pkg_dir.join("desk-new"), build_minimal_elf64_exec());
+    fs::write(pkg_dir.join("desk.png"), build_fake_png(64, 64, 5)).expect("Write icon");
+
+    let installed = env
+        .install_with(&pkg_dir, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+            f.fields.selected_executable = Some("desk-old".to_owned());
+            f.set_cli_symlink_name("desk-cli".to_owned());
+        })
+        .expect("Install DeskApp");
+
+    let original_manifest = env.read_manifest(&installed.app_id);
+    let original_desktop = env.read_desktop(&installed.app_id);
+
+    // Foreign CLI file blocks rename without mutating manifest, desktop entry, or old CLI command.
+    let foreign_cli = env.cli_file("taken-cmd");
+    fs::write(&foreign_cli, "#!/bin/sh\necho foreign\n").expect("Write foreign CLI");
+
+    let conflict_err = env
+        .edit_with(&installed.app_id, |f| {
+            f.set_app_name("Should Roll Back".to_owned());
+            f.set_cli_symlink_name("taken-cmd".to_owned());
+        })
+        .expect_err("Foreign CLI conflict must fail edit");
+    assert!(conflict_err.to_string().contains("taken-cmd"));
+    assert_eq!(env.read_manifest(&installed.app_id), original_manifest);
+    assert_eq!(env.read_desktop(&installed.app_id), original_desktop);
+    assert_eq!(
+        inspect_cli_target(&env.paths, "desk-cli"),
+        CliTargetState::OwnedByApp {
+            app_id: installed.app_id.clone(),
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(&foreign_cli).expect("Foreign CLI intact"),
+        "#!/bin/sh\necho foreign\n"
+    );
+
+    // Deleting the saved executable surfaces a repairable fallback in Edit mode.
+    fs::remove_file(env.app_file(&format!("{}/payload/desk-old", installed.app_id)))
+        .expect("Remove old executable");
+    let staged_broken = env
+        .inspect_for_edit(&installed.app_id)
+        .expect("Inspect broken executable app");
+    assert!(staged_broken.draft.saved_executable_missing);
+    assert_eq!(
+        staged_broken
+            .draft
+            .initial_preset
+            .selected_executable
+            .as_deref(),
+        Some("desk-new")
+    );
+    assert!(
+        staged_broken
+            .draft
+            .initial_preset
+            .notice_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("desk-old"))
+    );
+
+    let mut repair_form = InstallFormState::from_edit_draft(&staged_broken.draft);
+    repair_form.fields.comment = "Preserved across updates".to_owned();
+    let repair_submission = repair_form
+        .validate_submission()
+        .expect("Repair form validates");
+    assert!(repair_form.has_unsaved_edit_changes(&repair_submission));
+    let repair_req = repair_form.validate_edit().expect("Repair edit validates");
+    execute_edit(
+        &env.paths,
+        &repair_req,
+        &staged_broken.staging_dir,
+        &staged_broken.existing_manifest,
+    )
+    .expect("Repair edit succeeds");
+    assert_eq!(
+        env.read_manifest(&installed.app_id)
+            .launch
+            .executable_relpath,
+        "payload/desk-new"
+    );
+
+    // Subsequent Update preserves the Description customized in Edit mode.
+    let pkg_v2 = env.root.join("DeskApp-2.0");
+    write_exec(&pkg_v2.join("desk-new"), build_minimal_elf64_exec());
+    let update_staged =
+        inspect_package_for_update(&env.paths, &pkg_v2, &installed.app_id, &env.cancel, &|_| {})
+            .expect("Inspect v2 update");
+    let update_form = InstallFormState::from_draft(&update_staged.draft);
+    assert_eq!(update_form.fields.comment, "Preserved across updates");
+    let update_req = update_form.validate().expect("Update validates");
+    env.install(&update_req, &update_staged)
+        .expect("Update succeeds");
+    assert_eq!(
+        env.read_manifest(&installed.app_id)
+            .desktop
+            .comment
+            .as_deref(),
+        Some("Preserved across updates")
+    );
 }

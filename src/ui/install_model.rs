@@ -11,7 +11,7 @@ use crate::core::desktop_entry::is_valid_mime_type;
 pub use crate::core::heuristics::{
     default_cli_slug, derive_cli_slug, derive_display_name, path_display_name,
 };
-use crate::core::types::AppId;
+use crate::core::types::{AppId, ManifestPackageKind};
 use crate::core::update_match::allocate_unique_app_id;
 use crate::extract::scanner::file_starts_with_shebang;
 
@@ -287,6 +287,8 @@ pub struct EnvironmentVariableEntry {
 pub struct InstallFormPreset {
     /// Display name for the application.
     pub app_name: String,
+    /// Desktop entry description (`Comment=`).
+    pub comment: String,
     /// Selected icon tile identifier.
     pub selected_icon_id: String,
     /// Selected executable relative path, if any.
@@ -315,6 +317,34 @@ pub struct InstallFormPreset {
     pub notice_message: Option<String>,
 }
 
+/// Immutable target metadata for editing an already-installed Looseleaf application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditAppTarget {
+    /// Unique Looseleaf application identifier slug.
+    pub app_id: String,
+    /// Installed storage layout of the application.
+    pub package_kind: ManifestPackageKind,
+}
+
+/// Inspection snapshot used to initialize `LooseleafInstallDialog` in edit mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditInspectionDraft {
+    /// Immutable identifier and storage layout of the installed app.
+    pub target: EditAppTarget,
+    /// Installed payload size in bytes from the manifest.
+    pub installed_size_bytes: u64,
+    /// Directory opened when browsing for a custom executable.
+    pub browse_root: PathBuf,
+    /// Ranked executable candidates discovered in the installed payload.
+    pub executable_candidates: Vec<ExecutableCandidate>,
+    /// Selectable icon candidates, always including at least the generic fallback.
+    pub icon_candidates: Vec<IconCandidate>,
+    /// Saved editable form fields loaded from the installed manifest.
+    pub initial_preset: InstallFormPreset,
+    /// Whether the previously saved executable could not be found on disk.
+    pub saved_executable_missing: bool,
+}
+
 /// Inspection snapshot used to initialize or refresh `LooseleafInstallDialog`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallInspectionDraft {
@@ -330,8 +360,6 @@ pub struct InstallInspectionDraft {
     pub browse_root: PathBuf,
     /// Whether the "Install Unpacked" toggle is supported for this package.
     pub supports_unpacked_mode: bool,
-    /// Suggested desktop entry comment/description.
-    pub comment: String,
     /// Ranked executable candidates discovered in the package.
     pub executable_candidates: Vec<ExecutableCandidate>,
     /// Selectable icon candidates, always including at least the generic fallback.
@@ -388,9 +416,25 @@ pub enum CliCommandOrigin {
     UserEdited,
 }
 
+/// Active lifecycle mode of [`InstallFormState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormMode {
+    /// Installing a new package or updating an existing one with a new payload.
+    InstallOrUpdate,
+    /// Editing an already-installed application's details without touching its payload.
+    Edit {
+        /// Immutable target identifier and storage layout.
+        target: EditAppTarget,
+        /// Baseline validated edit request captured on open for dirty tracking.
+        initial_request: Option<Box<EditAppRequest>>,
+    },
+}
+
 /// Mutable form state edited inside `LooseleafInstallDialog`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallFormState {
+    /// Active lifecycle mode (`InstallOrUpdate` or `Edit`).
+    pub mode: FormMode,
     /// Original path selected or dropped by the user.
     pub source_path: PathBuf,
     /// Filename or folder name shown in the dialog header summary.
@@ -415,8 +459,6 @@ pub struct InstallFormState {
     pub executable_candidates: Vec<ExecutableCandidate>,
     /// Available icon candidates in tile-strip order.
     pub icon_candidates: Vec<IconCandidate>,
-    /// Harvested comment/description preserved for `.desktop` and manifest.
-    pub comment: String,
     /// Selected source-file handling action.
     pub source_action: SourceFileAction,
     /// High-risk generic `MimeType` values blocked from automatic registration.
@@ -478,6 +520,7 @@ impl InstallFormState {
         };
 
         Self {
+            mode: FormMode::InstallOrUpdate,
             source_path: draft.source_path.clone(),
             source_display_name: draft.source_display_name.clone(),
             source_size_bytes: draft.source_size_bytes,
@@ -490,7 +533,6 @@ impl InstallFormState {
             target_mode,
             executable_candidates: draft.executable_candidates.clone(),
             icon_candidates: draft.icon_candidates.clone(),
-            comment: draft.comment.clone(),
             source_action: draft.package_kind.default_source_action(),
             blocked_mime_types: draft.blocked_mime_types.clone(),
             cli_conflict_message: None,
@@ -504,6 +546,154 @@ impl InstallFormState {
             sandbox_sibling_elf_relpath: draft.sandbox_sibling_elf_relpath.clone(),
             existing_apparmor_profile: draft.existing_apparmor_profile.clone(),
             fields,
+        }
+    }
+
+    /// Initializes an editable form state for modifying an already-installed application.
+    #[must_use]
+    pub fn from_edit_draft(draft: &EditInspectionDraft) -> Self {
+        let package_kind = match draft.target.package_kind {
+            ManifestPackageKind::AppImage => InstallPackageKind::AppImage,
+            ManifestPackageKind::AppImageUnpacked | ManifestPackageKind::Directory => {
+                InstallPackageKind::Directory
+            }
+            ManifestPackageKind::Binary => InstallPackageKind::StandaloneBinary,
+        };
+
+        let mut fields = draft.initial_preset.clone();
+        if fields.cli_symlink_name.is_empty() {
+            fields.cli_symlink_name = default_cli_slug(&fields.app_name);
+        }
+
+        let mut form = Self {
+            mode: FormMode::Edit {
+                target: draft.target.clone(),
+                initial_request: None,
+            },
+            source_path: draft.browse_root.clone(),
+            source_display_name: fields.app_name.clone(),
+            source_size_bytes: Some(draft.installed_size_bytes),
+            package_kind,
+            browse_root: draft.browse_root.clone(),
+            supports_unpacked_mode: false,
+            existing_match: None,
+            detected_preset: fields.clone(),
+            existing_preset: None,
+            target_mode: InstallTargetMode::NewInstall,
+            executable_candidates: draft.executable_candidates.clone(),
+            icon_candidates: draft.icon_candidates.clone(),
+            source_action: SourceFileAction::KeepOriginal,
+            blocked_mime_types: Vec::new(),
+            cli_conflict_message: None,
+            // Never auto-rename an existing CLI command when editing the display name.
+            cli_command_origin: CliCommandOrigin::UserEdited,
+            host_apparmor_abi: None,
+            owner_uid: 0,
+            apps_dir: PathBuf::new(),
+            existing_app_ids: Vec::new(),
+            detected_chromium_sandbox: false,
+            chrome_sandbox_relpath: None,
+            sandbox_sibling_elf_relpath: None,
+            existing_apparmor_profile: None,
+            fields,
+        };
+
+        let baseline = (!draft.saved_executable_missing)
+            .then(|| form.validate_edit().ok().map(Box::new))
+            .flatten();
+        if let FormMode::Edit {
+            initial_request, ..
+        } = &mut form.mode
+        {
+            *initial_request = baseline;
+        }
+
+        form
+    }
+
+    /// Reports whether the form is editing an already-installed application.
+    #[must_use]
+    pub const fn is_edit_mode(&self) -> bool {
+        matches!(self.mode, FormMode::Edit { .. })
+    }
+
+    /// Reports whether the executable selector row should be displayed and required.
+    #[must_use]
+    pub const fn shows_executable_selector(&self) -> bool {
+        match &self.mode {
+            FormMode::InstallOrUpdate => self.package_kind.shows_executable_selector(),
+            FormMode::Edit { target, .. } => matches!(
+                target.package_kind,
+                ManifestPackageKind::Directory | ManifestPackageKind::AppImageUnpacked
+            ),
+        }
+    }
+
+    /// Reports whether source-file handling controls apply to this dialog session.
+    #[must_use]
+    pub const fn shows_source_action(&self) -> bool {
+        !self.is_edit_mode()
+    }
+
+    /// Reports whether the "Install Unpacked" toggle applies to this dialog session.
+    #[must_use]
+    pub const fn shows_unpacked_switch(&self) -> bool {
+        !self.is_edit_mode() && self.supports_unpacked_mode
+    }
+
+    /// Returns the owning `app_id` allowed to keep its existing `~/.local/bin` command.
+    #[must_use]
+    pub const fn cli_owner_app_id(&self) -> Option<&str> {
+        match &self.mode {
+            FormMode::Edit { target, .. } => Some(target.app_id.as_str()),
+            FormMode::InstallOrUpdate => match &self.target_mode {
+                InstallTargetMode::UpdateExisting(matched) => Some(matched.app_id.as_str()),
+                InstallTargetMode::NewInstall => None,
+            },
+        }
+    }
+
+    /// Returns the primary title shown in the top summary card of the Configure view.
+    #[must_use]
+    pub fn summary_title(&self) -> &str {
+        match &self.mode {
+            FormMode::InstallOrUpdate => &self.source_display_name,
+            FormMode::Edit { target, .. } => {
+                let trimmed = self.fields.app_name.trim();
+                if trimmed.is_empty() {
+                    &target.app_id
+                } else {
+                    trimmed
+                }
+            }
+        }
+    }
+
+    /// Returns the metadata subtitle shown in the top summary card of the Configure view.
+    #[must_use]
+    pub fn summary_meta(&self) -> String {
+        let kind_label = match &self.mode {
+            FormMode::InstallOrUpdate => self.package_kind.display_label(),
+            FormMode::Edit { target, .. } => manifest_package_kind_label(target.package_kind),
+        };
+
+        self.source_size_bytes.map_or_else(
+            || kind_label.to_owned(),
+            |bytes| format!("{kind_label} · {}", format_byte_size(bytes)),
+        )
+    }
+
+    /// Reports whether a validated submission contains effective changes to save in edit mode.
+    #[must_use]
+    pub fn has_unsaved_edit_changes(&self, validated: &DialogSubmitRequest) -> bool {
+        match (&self.mode, validated) {
+            (
+                FormMode::Edit {
+                    initial_request, ..
+                },
+                DialogSubmitRequest::Edit(current),
+            ) => initial_request.as_deref() != Some(current.as_ref()),
+            _ => true,
         }
     }
 
@@ -600,7 +790,7 @@ impl InstallFormState {
 
         let relative_or_full = match resolved_rel {
             Some(rel) => rel.to_string_lossy().into_owned(),
-            _ if self.package_kind.shows_executable_selector() => return false,
+            _ if self.shows_executable_selector() => return false,
             _ => path.to_string_lossy().into_owned(),
         };
 
@@ -628,6 +818,9 @@ impl InstallFormState {
     /// Computes the live `AppArmor` destination path, state, and verbatim profile preview.
     #[must_use]
     pub fn apparmor_preview(&self) -> Option<AppArmorPreview> {
+        if self.is_edit_mode() {
+            return None;
+        }
         let abi = self.host_apparmor_abi?;
         let app_id = self.predicted_app_id();
         let profile_file_path = format!(
@@ -801,7 +994,90 @@ impl InstallFormState {
     /// Returns a non-empty list of [`InstallValidationIssue`] values describing any invalid fields.
     pub fn validate(&self) -> Result<InstallRequest, Vec<InstallValidationIssue>> {
         let mut issues = Vec::new();
+        let common = self.validate_common_fields(&mut issues);
+        let (install_apparmor_profile, apparmor_target_relpath) =
+            self.validate_apparmor_selection(&mut issues);
 
+        if !issues.is_empty() {
+            return Err(issues);
+        }
+
+        Ok(InstallRequest {
+            source_path: self.source_path.clone(),
+            package_kind: self.package_kind,
+            target_mode: self.target_mode.clone(),
+            app_name: common.app_name,
+            comment: common.comment,
+            selected_icon: common.selected_icon,
+            executable_override: common.executable_override,
+            source_action: self.source_action,
+            install_unpacked: self.supports_unpacked_mode
+                && self.fields.appimage_mode.is_unpacked(),
+            launch_arguments: common.launch_arguments,
+            environment_variables: common.environment_variables,
+            categories: common.categories,
+            startup_wm_class: common.startup_wm_class,
+            mime_types: common.mime_types,
+            run_in_terminal: self.fields.run_in_terminal,
+            cli_symlink_name: common.cli_symlink_name,
+            install_apparmor_profile,
+            apparmor_target_relpath,
+        })
+    }
+
+    /// Validates all fields for an in-place edit and builds an [`EditAppRequest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-empty list of [`InstallValidationIssue`] values describing any invalid fields.
+    pub fn validate_edit(&self) -> Result<EditAppRequest, Vec<InstallValidationIssue>> {
+        let FormMode::Edit { target, .. } = &self.mode else {
+            return Err(vec![InstallValidationIssue::EmptyAppName]);
+        };
+
+        let mut issues = Vec::new();
+        let common = self.validate_common_fields(&mut issues);
+
+        if !issues.is_empty() {
+            return Err(issues);
+        }
+
+        Ok(EditAppRequest {
+            app_id: target.app_id.clone(),
+            app_name: common.app_name,
+            comment: common.comment,
+            selected_icon: common.selected_icon,
+            executable_override: common.executable_override,
+            launch_arguments: common.launch_arguments,
+            environment_variables: common.environment_variables,
+            categories: common.categories,
+            startup_wm_class: common.startup_wm_class,
+            mime_types: common.mime_types,
+            run_in_terminal: self.fields.run_in_terminal,
+            cli_symlink_name: common.cli_symlink_name,
+        })
+    }
+
+    /// Validates the form according to its active [`FormMode`] and builds a [`DialogSubmitRequest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-empty list of [`InstallValidationIssue`] values describing any invalid fields.
+    pub fn validate_submission(&self) -> Result<DialogSubmitRequest, Vec<InstallValidationIssue>> {
+        match &self.mode {
+            FormMode::InstallOrUpdate => self
+                .validate()
+                .map(|request| DialogSubmitRequest::Install(Box::new(request))),
+            FormMode::Edit { .. } => self
+                .validate_edit()
+                .map(|request| DialogSubmitRequest::Edit(Box::new(request))),
+        }
+    }
+
+    fn validate_common_fields(
+        &self,
+        issues: &mut Vec<InstallValidationIssue>,
+    ) -> ValidatedCommonFields {
         let trimmed_name = self.fields.app_name.trim();
         if trimmed_name.is_empty() {
             issues.push(InstallValidationIssue::EmptyAppName);
@@ -815,7 +1091,7 @@ impl InstallFormState {
             }
         };
 
-        let cleaned_env = self.validate_environment_variables(&mut issues);
+        let environment_variables = self.validate_environment_variables(issues);
         let mime_types = match parse_mime_types(&self.fields.mime_types_text) {
             Ok(list) => list,
             Err(issue) => {
@@ -844,51 +1120,44 @@ impl InstallFormState {
             None
         };
 
-        let executable_override = self
-            .fields
-            .selected_executable
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-
-        if self.package_kind.shows_executable_selector() && executable_override.is_none() {
-            issues.push(InstallValidationIssue::MissingExecutable);
-        }
-
-        let (install_apparmor_profile, apparmor_target_relpath) =
-            self.validate_apparmor_selection(&mut issues);
-
-        if !issues.is_empty() {
-            return Err(issues);
-        }
+        let executable_override = if self.shows_executable_selector() {
+            let selected = self
+                .fields
+                .selected_executable
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            if selected.is_none() {
+                issues.push(InstallValidationIssue::MissingExecutable);
+            }
+            selected
+        } else {
+            self.fields
+                .selected_executable
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
 
         let startup_wm_class = {
             let trimmed = self.fields.startup_wm_class.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
 
-        Ok(InstallRequest {
-            source_path: self.source_path.clone(),
-            package_kind: self.package_kind,
-            target_mode: self.target_mode.clone(),
+        ValidatedCommonFields {
             app_name: trimmed_name.to_owned(),
-            comment: self.comment.clone(),
+            comment: self.fields.comment.trim().to_owned(),
             selected_icon: self.active_icon_source(),
             executable_override,
-            source_action: self.source_action,
-            install_unpacked: self.supports_unpacked_mode
-                && self.fields.appimage_mode.is_unpacked(),
             launch_arguments,
-            environment_variables: cleaned_env,
+            environment_variables,
             categories: parse_categories(&self.fields.categories_text),
             startup_wm_class,
             mime_types,
-            run_in_terminal: self.fields.run_in_terminal,
             cli_symlink_name,
-            install_apparmor_profile,
-            apparmor_target_relpath,
-        })
+        }
     }
 
     fn validate_environment_variables(
@@ -1010,9 +1279,7 @@ impl InstallValidationIssue {
     pub fn user_message(&self) -> String {
         match self {
             Self::EmptyAppName => "Application name cannot be empty.".to_owned(),
-            Self::MissingExecutable => {
-                "Select an executable inside the application before installing.".to_owned()
-            }
+            Self::MissingExecutable => "Select an executable inside the application.".to_owned(),
             Self::UnclosedArgumentQuote => "Launch arguments contain an unclosed quote.".to_owned(),
             Self::InvalidMimeType { value } => format!(
                 "Invalid file or URL handler “{value}”. Use type/subtype format such as text/plain or x-scheme-handler/myapp."
@@ -1036,6 +1303,19 @@ impl InstallValidationIssue {
             | Self::AppArmorProfileUnavailable { reason } => reason.clone(),
         }
     }
+}
+
+struct ValidatedCommonFields {
+    app_name: String,
+    comment: String,
+    selected_icon: IconSource,
+    executable_override: Option<String>,
+    launch_arguments: Vec<String>,
+    environment_variables: Vec<EnvironmentVariableEntry>,
+    categories: Vec<String>,
+    startup_wm_class: Option<String>,
+    mime_types: Vec<String>,
+    cli_symlink_name: Option<String>,
 }
 
 /// Validated installation parameters emitted when the user clicks Install or Update.
@@ -1077,6 +1357,55 @@ pub struct InstallRequest {
     pub install_apparmor_profile: bool,
     /// Relative executable target inside `apps/<app-id>/` covered by the `AppArmor` profile.
     pub apparmor_target_relpath: Option<String>,
+}
+
+/// Validated in-place metadata and configuration changes emitted when saving an installed app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditAppRequest {
+    /// Immutable Looseleaf application identifier slug.
+    pub app_id: String,
+    /// Trimmed display name for the application.
+    pub app_name: String,
+    /// Trimmed desktop entry comment/description.
+    pub comment: String,
+    /// Selected icon source.
+    pub selected_icon: IconSource,
+    /// Relative executable path inside `payload/` for directory and unpacked `AppImage` apps.
+    pub executable_override: Option<String>,
+    /// Parsed launch arguments.
+    pub launch_arguments: Vec<String>,
+    /// Validated environment variable entries.
+    pub environment_variables: Vec<EnvironmentVariableEntry>,
+    /// Parsed and deduplicated `FreeDesktop` categories.
+    pub categories: Vec<String>,
+    /// Optional `StartupWMClass` override.
+    pub startup_wm_class: Option<String>,
+    /// Validated `FreeDesktop` `MimeType` values.
+    pub mime_types: Vec<String>,
+    /// Whether the application runs inside a terminal.
+    pub run_in_terminal: bool,
+    /// Optional `~/.local/bin` command symlink name.
+    pub cli_symlink_name: Option<String>,
+}
+
+/// Unified submission payload emitted by `LooseleafInstallDialog`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogSubmitRequest {
+    /// Install a new package or update an existing package's payload.
+    Install(Box<InstallRequest>),
+    /// Update metadata, icon, executable, launch, and desktop integration in place.
+    Edit(Box<EditAppRequest>),
+}
+
+/// Returns a human-readable UI label for an installed [`ManifestPackageKind`].
+#[must_use]
+pub const fn manifest_package_kind_label(kind: ManifestPackageKind) -> &'static str {
+    match kind {
+        ManifestPackageKind::AppImage => "AppImage",
+        ManifestPackageKind::AppImageUnpacked => "AppImage (Unpacked)",
+        ManifestPackageKind::Directory => "Directory",
+        ManifestPackageKind::Binary => "Executable",
+    }
 }
 
 /// Formats a list of parsed launch arguments back into a single shell-quoted string.
@@ -1207,7 +1536,6 @@ mod tests {
             package_kind,
             browse_root: PathBuf::from("/tmp"),
             supports_unpacked_mode: package_kind.supports_unpacked_mode(),
-            comment: String::new(),
             executable_candidates: Vec::new(),
             icon_candidates: vec![IconCandidate {
                 id: fallback_icon_id.clone(),
@@ -1217,6 +1545,7 @@ mod tests {
             existing_match: None,
             detected_preset: InstallFormPreset {
                 app_name: name.to_owned(),
+                comment: String::new(),
                 selected_icon_id: fallback_icon_id,
                 selected_executable: None,
                 appimage_mode: AppImagePayloadMode::SingleFile,
@@ -1546,5 +1875,180 @@ mod tests {
             form.fields.launch_arguments_text,
             "--ozone-platform=wayland"
         );
+    }
+
+    fn sample_edit_draft(package_kind: ManifestPackageKind) -> EditInspectionDraft {
+        let icon_candidates = vec![
+            IconCandidate {
+                id: EXISTING_ICON_ID.to_owned(),
+                source: IconSource::File(PathBuf::from(
+                    "/home/user/.local/share/looseleaf/icons/demo.png",
+                )),
+                caption: "Current".to_owned(),
+            },
+            IconCandidate {
+                id: FALLBACK_ICON_ID.to_owned(),
+                source: IconSource::GenericFallback,
+                caption: "Default".to_owned(),
+            },
+        ];
+
+        let executable_candidates = match package_kind {
+            ManifestPackageKind::Directory | ManifestPackageKind::AppImageUnpacked => {
+                vec![ExecutableCandidate {
+                    relative_path: "bin/demo".to_owned(),
+                    display_label: "bin/demo (ELF)".to_owned(),
+                    is_script: false,
+                }]
+            }
+            ManifestPackageKind::AppImage | ManifestPackageKind::Binary => Vec::new(),
+        };
+
+        let selected_executable = executable_candidates
+            .first()
+            .map(|candidate| candidate.relative_path.clone());
+
+        EditInspectionDraft {
+            target: EditAppTarget {
+                app_id: "demo".to_owned(),
+                package_kind,
+            },
+            installed_size_bytes: 2048,
+            browse_root: PathBuf::from("/tmp/demo/payload"),
+            executable_candidates,
+            icon_candidates,
+            initial_preset: InstallFormPreset {
+                app_name: "Demo".to_owned(),
+                comment: "Initial description".to_owned(),
+                selected_icon_id: EXISTING_ICON_ID.to_owned(),
+                selected_executable,
+                appimage_mode: AppImagePayloadMode::SingleFile,
+                launch_arguments_text: "--flag".to_owned(),
+                environment_variables: vec![EnvironmentVariableEntry {
+                    key: "FOO".to_owned(),
+                    value: "bar".to_owned(),
+                }],
+                categories_text: "Utility".to_owned(),
+                startup_wm_class: "demo".to_owned(),
+                mime_types_text: "text/plain".to_owned(),
+                run_in_terminal: false,
+                cli_symlink_enabled: true,
+                cli_symlink_name: "demo".to_owned(),
+                install_apparmor_profile: false,
+                notice_message: None,
+            },
+            saved_executable_missing: false,
+        }
+    }
+
+    #[test]
+    fn edit_mode_tracks_dirty_changes_and_preserves_cli_name_on_rename() {
+        let draft = sample_edit_draft(ManifestPackageKind::Directory);
+        let mut form = InstallFormState::from_edit_draft(&draft);
+
+        assert!(form.is_edit_mode());
+        assert!(form.shows_executable_selector());
+        assert!(!form.shows_source_action());
+        assert!(!form.shows_unpacked_switch());
+        assert!(form.apparmor_preview().is_none());
+        assert_eq!(form.cli_owner_app_id(), Some("demo"));
+        assert_eq!(form.summary_title(), "Demo");
+        assert_eq!(form.summary_meta(), "Directory · 2 KB");
+
+        let unchanged = form
+            .validate_submission()
+            .expect("Initial edit state should validate");
+        assert!(!form.has_unsaved_edit_changes(&unchanged));
+
+        // No-op whitespace and blank env rows keep Save disabled.
+        form.fields.app_name = "  Demo  ".to_owned();
+        form.fields.comment = " Initial description ".to_owned();
+        form.fields.categories_text = "Utility;".to_owned();
+        form.fields
+            .environment_variables
+            .push(EnvironmentVariableEntry {
+                key: String::new(),
+                value: String::new(),
+            });
+        let normalized = form.validate_submission().expect("Normalized state valid");
+        assert!(!form.has_unsaved_edit_changes(&normalized));
+
+        // Renaming display name in Edit mode must NOT mutate the installed CLI command.
+        form.set_app_name("Demo Pro".to_owned());
+        assert_eq!(form.fields.cli_symlink_name, "demo");
+        assert_eq!(form.summary_title(), "Demo Pro");
+        let renamed = form.validate_submission().expect("Renamed state valid");
+        assert!(form.has_unsaved_edit_changes(&renamed));
+
+        // Reverting name disables Save again.
+        form.set_app_name("Demo".to_owned());
+        let reverted = form.validate_submission().expect("Reverted state valid");
+        assert!(!form.has_unsaved_edit_changes(&reverted));
+
+        // Updating Description or switching custom icon path enables Save.
+        form.fields.comment = "Updated description".to_owned();
+        let desc_changed = form.validate_submission().expect("Updated desc valid");
+        assert!(form.has_unsaved_edit_changes(&desc_changed));
+        form.fields.comment = "Initial description".to_owned();
+
+        form.set_custom_icon(PathBuf::from("/tmp/icon-a.png"));
+        let custom_a = form.validate_submission().expect("Custom icon A valid");
+        assert!(form.has_unsaved_edit_changes(&custom_a));
+        form.set_custom_icon(PathBuf::from("/tmp/icon-b.png"));
+        let custom_b = form.validate_submission().expect("Custom icon B valid");
+        assert_ne!(custom_a, custom_b);
+        assert!(form.has_unsaved_edit_changes(&custom_b));
+    }
+
+    #[test]
+    fn edit_mode_respects_package_kind_executable_selector_and_missing_saved_exec() {
+        let mut unpacked_draft = sample_edit_draft(ManifestPackageKind::AppImageUnpacked);
+        unpacked_draft.saved_executable_missing = true;
+        let unpacked_form = InstallFormState::from_edit_draft(&unpacked_draft);
+        assert!(unpacked_form.shows_executable_selector());
+        assert_eq!(unpacked_form.summary_meta(), "AppImage (Unpacked) · 2 KB");
+        let repair_req = unpacked_form
+            .validate_submission()
+            .expect("Fallback executable validates");
+        assert!(
+            unpacked_form.has_unsaved_edit_changes(&repair_req),
+            "Missing saved executable must allow saving the suggested fallback immediately"
+        );
+
+        let appimage_form =
+            InstallFormState::from_edit_draft(&sample_edit_draft(ManifestPackageKind::AppImage));
+        assert!(!appimage_form.shows_executable_selector());
+        assert_eq!(appimage_form.summary_meta(), "AppImage · 2 KB");
+
+        let binary_form =
+            InstallFormState::from_edit_draft(&sample_edit_draft(ManifestPackageKind::Binary));
+        assert!(!binary_form.shows_executable_selector());
+        assert_eq!(binary_form.summary_meta(), "Executable · 2 KB");
+    }
+
+    #[test]
+    fn description_round_trips_and_swaps_between_update_and_new_install_presets() {
+        let mut draft = sample_draft(InstallPackageKind::Archive, "Notes");
+        draft.detected_preset.selected_executable = Some("notes".to_owned());
+        draft.detected_preset.comment = "Detected comment".to_owned();
+        draft.existing_match = Some(ExistingAppMatch {
+            app_id: "notes".to_owned(),
+            display_name: "Notes".to_owned(),
+            origin: UpdateTargetOrigin::SmartMatch,
+        });
+        let mut saved = draft.detected_preset.clone();
+        saved.comment = "Custom saved description".to_owned();
+        draft.existing_preset = Some(saved);
+
+        let mut form = InstallFormState::from_draft(&draft);
+        assert_eq!(form.fields.comment, "Custom saved description");
+        let update_req = form.validate().expect("Update validates");
+        assert_eq!(update_req.comment, "Custom saved description");
+
+        form.toggle_target_mode();
+        assert_eq!(form.fields.comment, "Detected comment");
+        form.fields.comment = "  Edited comment  ".to_owned();
+        let new_req = form.validate().expect("New install validates");
+        assert_eq!(new_req.comment, "Edited comment");
     }
 }

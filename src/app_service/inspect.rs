@@ -47,20 +47,20 @@ pub struct StagedInspection {
     pub existing_manifest: Option<AppManifest>,
 }
 
-struct StagingCleanupGuard {
+pub(crate) struct StagingCleanupGuard {
     staging_dir: PathBuf,
     armed: bool,
 }
 
 impl StagingCleanupGuard {
-    const fn new(staging_dir: PathBuf) -> Self {
+    pub(crate) const fn new(staging_dir: PathBuf) -> Self {
         Self {
             staging_dir,
             armed: true,
         }
     }
 
-    const fn disarm(&mut self) {
+    pub(crate) const fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -284,12 +284,12 @@ fn build_initial_inspection_draft(
         package_kind: discovered.package_kind,
         browse_root: discovered.browse_root,
         supports_unpacked_mode: discovered.supports_unpacked_mode,
-        comment: derived_meta.comment.clone(),
         executable_candidates,
         icon_candidates,
         existing_match: None,
         detected_preset: InstallFormPreset {
             app_name: derived_meta.name.clone(),
+            comment: derived_meta.comment.clone(),
             selected_icon_id,
             selected_executable,
             appimage_mode: AppImagePayloadMode::SingleFile,
@@ -428,7 +428,7 @@ fn discover_package(
     })
 }
 
-fn build_executable_candidates(
+pub(crate) fn build_executable_candidates(
     package_kind: InstallPackageKind,
     source_display_name: &str,
     raw_executables: &[RawExecutableCandidate],
@@ -469,7 +469,7 @@ fn build_executable_candidates(
     }
 }
 
-fn build_icon_candidates(
+pub(crate) fn build_icon_candidates(
     raw_icons: &[RawIconCandidate],
     hints: &PackageHints,
 ) -> (Vec<IconCandidate>, String) {
@@ -567,6 +567,7 @@ fn apply_existing_match_to_draft(
     });
     draft.existing_preset = Some(InstallFormPreset {
         app_name: manifest.name.clone(),
+        comment: manifest.desktop.comment.clone().unwrap_or_default(),
         selected_icon_id,
         selected_executable,
         appimage_mode,

@@ -76,7 +76,7 @@
                       </object>
                     </child>
                     <child>
-                      <object class="GtkLabel">
+                      <object class="GtkLabel" id="inspecting_title_label">
                         <property name="label">Inspecting Package…</property>
                         <style>
                           <class name="title-3"/>
@@ -223,6 +223,11 @@
                                   </object>
                                 </child>
                                 <child>
+                                  <object class="AdwEntryRow" id="description_row">
+                                    <property name="title">Description</property>
+                                  </object>
+                                </child>
+                                <child>
                                   <object class="AdwComboRow" id="executable_row">
                                     <property name="title">Executable</property>
                                     <child type="suffix">
@@ -357,6 +362,7 @@
                                     <child>
                                       <object class="AdwEntryRow" id="mime_types_row">
                                         <property name="title">File &amp; URL Handlers</property>
+                                        <property name="use-markup">false</property>
                                       </object>
                                     </child>
 
