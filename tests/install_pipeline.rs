@@ -834,48 +834,6 @@ fn cli_target_rejects_path_traversal_commands() {
 }
 
 #[test]
-#[ignore = "Reads external ~/Downloads/Antigravity.tar.gz archive when explicitly invoked"]
-fn antigravity_downloads_smoke() {
-    let home = std::env::var_os("HOME").expect("HOME must be set");
-    let archive_path = PathBuf::from(home).join("Downloads/Antigravity.tar.gz");
-    assert!(
-        archive_path.is_file(),
-        "Expected {}",
-        archive_path.display()
-    );
-
-    let env = TestEnv::new();
-    let staged = env
-        .inspect(&archive_path)
-        .expect("Antigravity.tar.gz inspection should succeed");
-    assert_eq!(staged.draft.detected_preset.app_name, "Antigravity");
-    assert_eq!(
-        staged.draft.detected_preset.selected_executable.as_deref(),
-        Some("antigravity")
-    );
-    assert!(
-        staged.draft.icon_candidates.iter().any(|icon| {
-            icon.id == staged.draft.detected_preset.selected_icon_id && icon.caption == "512px"
-        }),
-        "Expected 512px icon from Antigravity resources/app.asar, got {:?}",
-        staged.draft.icon_candidates
-    );
-
-    let req = InstallFormState::from_draft(&staged.draft)
-        .validate()
-        .expect("Antigravity form should validate");
-    let outcome = env
-        .install(&req, &staged)
-        .expect("Isolated Antigravity install should succeed");
-
-    assert_eq!(outcome.app_id, "antigravity");
-    assert!(env.app_file("antigravity/payload/antigravity").is_file());
-    assert!(env.icon_file("antigravity.png").is_file());
-    assert!(env.desktop_file("antigravity").is_file());
-    assert!(env.cli_file("antigravity").exists());
-}
-
-#[test]
 fn detects_chromium_sandbox_and_generates_opt_in_apparmor_preview() {
     let env = TestEnv::new();
     let electron_dir = env.root.join("ElectronSample-1.0");
