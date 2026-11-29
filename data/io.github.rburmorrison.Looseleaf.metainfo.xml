@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.rburmorrison.Looseleaf</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>Looseleaf</name>
+  <summary>Install and manage AppImages, archives, and loose applications</summary>
+  <developer id="io.github.rburmorrison">
+    <name>Ryan Burmeister-Morrison</name>
+  </developer>
+
+  <description>
+    <p>
+      Looseleaf is a native GTK4 and Libadwaita application for installing,
+      updating, and managing Linux graphical applications distributed outside
+      distribution repositories as AppImages, archives, loose directories, or
+      standalone executables.
+    </p>
+    <p>
+      Drop an application package into Looseleaf to inspect its metadata
+      passively without executing it, configure launch options, create
+      desktop entries and optional CLI symlinks, and manage per-application
+      AppArmor profiles when supported by the host system.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.rburmorrison.Looseleaf.desktop</launchable>
+  <url type="homepage">https://github.com/rburmorrison/Looseleaf</url>
+  <url type="bugtracker">https://github.com/rburmorrison/Looseleaf/issues</url>
+  <url type="vcs-browser">https://github.com/rburmorrison/Looseleaf</url>
+
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </recommends>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-11-29" />
+  </releases>
+</component>

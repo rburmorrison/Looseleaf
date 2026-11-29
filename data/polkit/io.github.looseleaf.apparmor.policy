@@ -4,7 +4,7 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
   <vendor>Looseleaf</vendor>
-  <vendor_url>https://github.com/looseleaf</vendor_url>
+  <vendor_url>https://github.com/rburmorrison/Looseleaf</vendor_url>
   <action id="io.github.looseleaf.apparmor.manage">
     <description>Manage Looseleaf AppArmor Profiles</description>
     <message>Authentication is required to create, update, or remove a per-application AppArmor profile.</message>

@@ -2,6 +2,11 @@
 name = "looseleaf-apparmor-helper"
 version = "0.1.0"
 edition = "2024"
+authors = ["Ryan Burmeister-Morrison <rburmeistermorrison@gmail.com>"]
+description = "Privileged AppArmor profile helper for Looseleaf"
+license = "GPL-3.0-or-later"
+homepage = "https://github.com/rburmorrison/Looseleaf"
+repository = "https://github.com/rburmorrison/Looseleaf"
 
 [lints]
 workspace = true

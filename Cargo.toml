@@ -6,6 +6,11 @@ resolver = "3"
 name = "looseleaf"
 version = "0.1.0"
 edition = "2024"
+authors = ["Ryan Burmeister-Morrison <rburmeistermorrison@gmail.com>"]
+description = "Install and manage AppImages, archives, and loose applications"
+license = "GPL-3.0-or-later"
+homepage = "https://github.com/rburmorrison/Looseleaf"
+repository = "https://github.com/rburmorrison/Looseleaf"
 
 [dependencies]
 async-channel = "2.5.0"
@@ -42,3 +47,46 @@ unwrap_used = "deny"
 # Suppressions must be #[expect(..., reason = "...")], never #[allow].
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+
+[profile.release]
+strip = "symbols"
+
+[package.metadata.deb]
+maintainer = "Ryan Burmeister-Morrison <rburmeistermorrison@gmail.com>"
+copyright = "2026, Ryan Burmeister-Morrison"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+Looseleaf is a native GTK4 and Libadwaita application for installing, \
+updating, and managing Linux graphical applications distributed as \
+AppImages, archives, loose directories, or standalone executables."""
+depends = "$auto, hicolor-icon-theme"
+recommends = "pkexec"
+suggests = "apparmor"
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/looseleaf", "usr/bin/", "755"],
+    ["target/release/looseleaf-apparmor-helper", "usr/libexec/", "755"],
+    ["data/io.github.rburmorrison.Looseleaf.desktop", "usr/share/applications/", "644"],
+    ["data/io.github.rburmorrison.Looseleaf.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["data/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["data/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/", "644"],
+    ["data/polkit/io.github.looseleaf.apparmor.policy", "usr/share/polkit-1/actions/", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/looseleaf", dest = "/usr/bin/looseleaf", mode = "755" },
+    { source = "target/release/looseleaf-apparmor-helper", dest = "/usr/libexec/looseleaf-apparmor-helper", mode = "755" },
+    { source = "data/io.github.rburmorrison.Looseleaf.desktop", dest = "/usr/share/applications/io.github.rburmorrison.Looseleaf.desktop", mode = "644" },
+    { source = "data/io.github.rburmorrison.Looseleaf.metainfo.xml", dest = "/usr/share/metainfo/io.github.rburmorrison.Looseleaf.metainfo.xml", mode = "644" },
+    { source = "data/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg", mode = "644" },
+    { source = "data/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg", dest = "/usr/share/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg", mode = "644" },
+    { source = "data/polkit/io.github.looseleaf.apparmor.policy", dest = "/usr/share/polkit-1/actions/io.github.looseleaf.apparmor.policy", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/looseleaf/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+gtk4 = ">= 4.14"
+libadwaita = ">= 1.7"
+hicolor-icon-theme = "*"
