@@ -1,0 +1,159 @@
+name: Build Packages
+
+on:
+  workflow_call:
+    inputs:
+      artifact-retention-days:
+        description: Retention period in days for uploaded package artifacts
+        required: false
+        type: number
+        default: 7
+
+permissions:
+  contents: read
+
+jobs:
+  package-deb:
+    name: Build & Smoke-Test .deb (Debian 13)
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & validation dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libglib2.0-dev-bin \
+            dpkg-dev \
+            desktop-file-utils \
+            appstream
+
+      - name: Install cargo-deb
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debian-trixie-deb
+
+      - name: Build release workspace binaries
+        run: cargo build --release --locked --workspace
+
+      - name: Build .deb package
+        run: cargo deb --no-build --no-strip
+
+      - name: Smoke-test .deb package
+        run: |
+          deb_count=$(find target/debian -maxdepth 1 -name '*.deb' | wc -l)
+          test "$deb_count" -eq 1
+          deb_path=$(find target/debian -maxdepth 1 -name '*.deb' | head -n 1)
+
+          dpkg-deb -I "$deb_path"
+          dpkg-deb -c "$deb_path"
+
+          apt-get install -y "./$deb_path"
+
+          test -x /usr/bin/looseleaf
+          test "$(stat -c '%u:%g %a' /usr/libexec/looseleaf-apparmor-helper)" = "0:0 755"
+          test -f /usr/share/polkit-1/actions/io.github.looseleaf.apparmor.policy
+          test -f /usr/share/applications/io.github.rburmorrison.Looseleaf.desktop
+          test -f /usr/share/metainfo/io.github.rburmorrison.Looseleaf.metainfo.xml
+          test -f /usr/share/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg
+          test -f /usr/share/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg
+          test -f /usr/share/doc/looseleaf/copyright
+          ! ldd /usr/bin/looseleaf | grep -q "not found"
+          desktop-file-validate /usr/share/applications/io.github.rburmorrison.Looseleaf.desktop
+          appstreamcli validate --no-net /usr/share/metainfo/io.github.rburmorrison.Looseleaf.metainfo.xml
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: looseleaf-deb-x86_64
+          path: target/debian/*.deb
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact-retention-days }}
+
+  package-rpm:
+    name: Build & Smoke-Test .rpm (Fedora 44)
+    runs-on: ubuntu-latest
+    container: fedora:44
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & validation dependencies
+        run: |
+          dnf install -y \
+            gcc \
+            pkgconf-pkg-config \
+            gtk4-devel \
+            libadwaita-devel \
+            glib2-devel \
+            rpm-build \
+            desktop-file-utils \
+            appstream \
+            curl \
+            tar \
+            git
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install cargo-generate-rpm
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-generate-rpm
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fedora-44-rpm
+
+      - name: Build release workspace binaries
+        run: cargo build --release --locked --workspace
+
+      - name: Build .rpm package
+        run: cargo generate-rpm --auto-req auto
+
+      - name: Smoke-test .rpm package
+        run: |
+          rpm_count=$(find target/generate-rpm -maxdepth 1 -name '*.rpm' | wc -l)
+          test "$rpm_count" -eq 1
+          rpm_path=$(find target/generate-rpm -maxdepth 1 -name '*.rpm' | head -n 1)
+
+          rpm -qip "$rpm_path"
+          rpm -qlp "$rpm_path"
+          rpm -qRp "$rpm_path"
+
+          dnf install -y "$rpm_path"
+
+          test -x /usr/bin/looseleaf
+          test "$(stat -c '%u:%g %a' /usr/libexec/looseleaf-apparmor-helper)" = "0:0 755"
+          test -f /usr/share/polkit-1/actions/io.github.looseleaf.apparmor.policy
+          test -f /usr/share/applications/io.github.rburmorrison.Looseleaf.desktop
+          test -f /usr/share/metainfo/io.github.rburmorrison.Looseleaf.metainfo.xml
+          test -f /usr/share/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg
+          test -f /usr/share/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg
+          test -f /usr/share/licenses/looseleaf/LICENSE
+          ! ldd /usr/bin/looseleaf | grep -q "not found"
+          desktop-file-validate /usr/share/applications/io.github.rburmorrison.Looseleaf.desktop
+          appstreamcli validate --no-net /usr/share/metainfo/io.github.rburmorrison.Looseleaf.metainfo.xml
+
+      - name: Upload .rpm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: looseleaf-rpm-x86_64
+          path: target/generate-rpm/*.rpm
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact-retention-days }}

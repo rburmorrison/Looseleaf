@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    name: Verify Release Tag Matches Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate version alignment
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import tomllib
+          import xml.etree.ElementTree as ET
+
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          if not ref_name.startswith("v"):
+              sys.exit(f"Expected tag starting with 'v', got: {ref_name}")
+          tag_version = ref_name[1:]
+
+          with open("Cargo.toml", "rb") as f:
+              root_version = tomllib.load(f)["package"]["version"]
+          if root_version != tag_version:
+              sys.exit(f"Cargo.toml version ({root_version}) != tag version ({tag_version})")
+
+          with open("crates/looseleaf-apparmor-helper/Cargo.toml", "rb") as f:
+              helper_version = tomllib.load(f)["package"]["version"]
+          if helper_version != tag_version:
+              sys.exit(
+                  f"Helper Cargo.toml version ({helper_version}) != tag version ({tag_version})"
+              )
+
+          tree = ET.parse("data/io.github.rburmorrison.Looseleaf.metainfo.xml")
+          releases = [
+              el.attrib.get("version")
+              for el in tree.findall("./releases/release")
+              if el.attrib.get("version")
+          ]
+          if tag_version not in releases:
+              sys.exit(
+                  f"Metainfo XML missing <release version=\"{tag_version}\"/> (found: {releases})"
+              )
+
+          print(f"Verified tag {ref_name} matches Cargo manifests and AppStream metainfo.")
+          PY
+
+  verify:
+    needs: verify-tag
+    uses: ./.github/workflows/verify.yml
+
+  packages:
+    needs: verify
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      artifact-retention-days: 14
+
+  publish-release:
+    name: Create Draft GitHub Release
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: looseleaf-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify artifacts and generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          deb_count=$(find . -maxdepth 1 -name '*.deb' | wc -l)
+          rpm_count=$(find . -maxdepth 1 -name '*.rpm' | wc -l)
+          test "$deb_count" -eq 1
+          test "$rpm_count" -eq 1
+          ls -1 *.deb *.rpm
+          sha256sum *.deb *.rpm > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create draft GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/SHA256SUMS.txt

@@ -1,0 +1,49 @@
+name: Verify
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Format, Clippy, Tests & Desktop Validation
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK4, Libadwaita & desktop validation tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libglib2.0-dev-bin \
+            desktop-file-utils \
+            appstream
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debian-trixie-verify
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Validate desktop entry
+        run: desktop-file-validate data/io.github.rburmorrison.Looseleaf.desktop
+
+      - name: Validate AppStream metainfo
+        run: appstreamcli validate --no-net data/io.github.rburmorrison.Looseleaf.metainfo.xml

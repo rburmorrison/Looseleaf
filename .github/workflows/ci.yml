@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+
+  detect-packaging-changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      packaging: ${{ steps.filter.outputs.packaging }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect packaging file changes
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            packaging:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'LICENSE'
+              - 'build.rs'
+              - 'data/**'
+              - '.github/**'
+
+  packages:
+    needs: [verify, detect-packaging-changes]
+    if: ${{ !failure() && !cancelled() && needs.verify.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.detect-packaging-changes.outputs.packaging == 'true') }}
+    uses: ./.github/workflows/build-packages.yml
+    with:
+      artifact-retention-days: 7
