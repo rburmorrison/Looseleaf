@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -12,11 +12,12 @@ use crate::app_service::apparmor::{
     inspect_installed_app_apparmor, launch_installed_app,
     remove_apparmor_profile_for_installed_app,
 };
-use crate::app_service::inspect::inspect_package;
+use crate::app_service::inspect::{inspect_package, inspect_package_for_update};
 use crate::app_service::install::execute_install;
+use crate::app_service::uninstall::{UninstallPlan, build_uninstall_plan, execute_uninstall};
 use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::core::heuristics::path_display_name;
-use crate::core::types::{AppManifest, ManifestPackageKind};
+use crate::core::types::{AppId, AppManifest, ManifestPackageKind};
 use crate::extract::CancelToken;
 use crate::platform::cli::ensure_cli_target_available;
 use crate::platform::desktop::resolve_managed_icon_path;
@@ -46,6 +47,11 @@ const ARCHIVE_PATTERNS: &[&str] = &[
 struct ActiveInstallSession {
     staging_dir: PathBuf,
     existing_manifest: Option<AppManifest>,
+}
+
+struct UpdateChooserTarget {
+    app_id: String,
+    app_name: String,
 }
 
 mod imp {
@@ -97,6 +103,14 @@ mod imp {
         #[template_child]
         pub inspector_launch_button: TemplateChild<gtk4::Button>,
         #[template_child]
+        pub inspector_update_split_button: TemplateChild<adw::SplitButton>,
+        #[template_child]
+        pub inspector_open_folder_button: TemplateChild<gtk4::Button>,
+        #[template_child]
+        pub inspector_uninstall_spinner: TemplateChild<adw::Spinner>,
+        #[template_child]
+        pub inspector_uninstall_button: TemplateChild<gtk4::Button>,
+        #[template_child]
         pub inspector_exec_row: TemplateChild<adw::ActionRow>,
         #[template_child]
         pub inspector_cli_row: TemplateChild<adw::ActionRow>,
@@ -123,6 +137,7 @@ mod imp {
 
         pub manifests: RefCell<Vec<AppManifest>>,
         pub selected_app_id: RefCell<Option<String>>,
+        pub uninstalling_app_id: RefCell<Option<String>>,
         pub apparmor_busy: Cell<bool>,
     }
 
@@ -271,6 +286,16 @@ impl LooseleafWindow {
             Self::launch_selected_app,
         );
         on_clicked(
+            &imp.inspector_open_folder_button,
+            self,
+            Self::open_selected_app_folder,
+        );
+        on_clicked(
+            &imp.inspector_uninstall_button,
+            self,
+            Self::confirm_uninstall_selected_app,
+        );
+        on_clicked(
             &imp.inspector_apparmor_apply_button,
             self,
             Self::trigger_selected_apparmor_apply,
@@ -415,7 +440,38 @@ impl LooseleafWindow {
 
         let summary = inspect_installed_app_apparmor(paths, &manifest);
         self.apply_inspector_apparmor_summary(&summary);
+        self.sync_inspector_action_sensitivity();
         imp.split_view.set_show_sidebar(true);
+    }
+
+    fn is_selected_app_uninstalling(&self) -> bool {
+        let selected_id = self.imp().selected_app_id.borrow().clone();
+        selected_id.is_some() && *self.imp().uninstalling_app_id.borrow() == selected_id
+    }
+
+    fn is_selected_app_mutation_busy(&self) -> bool {
+        self.imp().apparmor_busy.get() || self.is_selected_app_uninstalling()
+    }
+
+    fn sync_inspector_action_sensitivity(&self) {
+        let imp = self.imp();
+        let uninstalling_selected = self.is_selected_app_uninstalling();
+        let mutation_busy = imp.apparmor_busy.get() || uninstalling_selected;
+
+        imp.inspector_launch_button
+            .set_sensitive(!uninstalling_selected);
+        imp.inspector_open_folder_button
+            .set_sensitive(!uninstalling_selected);
+        imp.inspector_update_split_button
+            .set_sensitive(!mutation_busy);
+        imp.inspector_uninstall_button.set_sensitive(!mutation_busy);
+        imp.inspector_uninstall_spinner
+            .set_visible(uninstalling_selected);
+
+        if uninstalling_selected {
+            imp.inspector_apparmor_apply_button.set_sensitive(false);
+            imp.inspector_apparmor_remove_button.set_sensitive(false);
+        }
     }
 
     fn apply_inspector_apparmor_summary(&self, summary: &InstalledAppAppArmorSummary) {
@@ -437,8 +493,9 @@ impl LooseleafWindow {
             summary.preview_text.as_deref().map_err(String::as_str),
         );
 
-        let busy = imp.apparmor_busy.get();
-        imp.inspector_apparmor_spinner.set_visible(busy);
+        let busy = imp.apparmor_busy.get() || self.is_selected_app_uninstalling();
+        imp.inspector_apparmor_spinner
+            .set_visible(imp.apparmor_busy.get());
 
         let can_target = matches!(
             summary.target_resolution,
@@ -487,12 +544,132 @@ impl LooseleafWindow {
     }
 
     fn launch_selected_app(&self) {
+        if self.is_selected_app_uninstalling() {
+            return;
+        }
         let Some((paths, manifest)) = self.selected_app_context() else {
             return;
         };
         if let Err(err) = launch_installed_app(&paths, &manifest) {
             self.show_toast(&err.to_string());
         }
+    }
+
+    fn open_selected_app_folder(&self) {
+        if self.is_selected_app_uninstalling() {
+            return;
+        }
+        let Some((paths, manifest)) = self.selected_app_context() else {
+            return;
+        };
+        let Ok(app_id) = AppId::parse(&manifest.app_id) else {
+            self.show_toast("Application folder could not be resolved.");
+            return;
+        };
+        let app_dir = paths.app_dir(&app_id);
+        if !app_dir.is_dir() {
+            self.show_toast("Application folder could not be found.");
+            self.reload_library();
+            return;
+        }
+
+        let launcher = gtk4::FileLauncher::new(Some(&gio::File::for_path(&app_dir)));
+        launcher.launch(
+            Some(self),
+            gio::Cancellable::NONE,
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |result| {
+                    if let Err(error) = result
+                        && !error.matches(gtk4::DialogError::Dismissed)
+                    {
+                        window.show_toast(&format!("Could not open folder: {error}"));
+                    }
+                }
+            ),
+        );
+    }
+
+    fn confirm_uninstall_selected_app(&self) {
+        if self.is_selected_app_mutation_busy() || self.imp().uninstalling_app_id.borrow().is_some()
+        {
+            return;
+        }
+        let Some((paths, manifest)) = self.selected_app_context() else {
+            return;
+        };
+
+        let plan = match build_uninstall_plan(&paths, &manifest) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.show_toast(&err.to_string());
+                return;
+            }
+        };
+
+        let dialog = build_uninstall_alert_dialog(&plan);
+        dialog.connect_response(
+            None,
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_, response| {
+                    if response == "uninstall"
+                        && !window.is_selected_app_mutation_busy()
+                        && window.imp().uninstalling_app_id.borrow().is_none()
+                    {
+                        window.run_uninstall_task(paths.clone(), plan.clone());
+                    }
+                }
+            ),
+        );
+        dialog.present(Some(self));
+    }
+
+    fn run_uninstall_task(&self, paths: LooseleafPaths, plan: UninstallPlan) {
+        let app_id = plan.app_id.as_str().to_owned();
+        let app_name = plan.app_name.clone();
+        *self.imp().uninstalling_app_id.borrow_mut() = Some(app_id.clone());
+        self.sync_inspector_action_sensitivity();
+
+        let window_weak = self.downgrade();
+        spawn_oneshot(
+            move || execute_uninstall(&paths, &plan),
+            move |result| {
+                let Some(window) = window_weak.upgrade() else {
+                    return;
+                };
+                *window.imp().uninstalling_app_id.borrow_mut() = None;
+
+                match result {
+                    Ok(()) => {
+                        let still_selected = window.imp().selected_app_id.borrow().as_deref()
+                            == Some(app_id.as_str());
+                        if still_selected {
+                            window.close_inspector();
+                        }
+                        window.reload_library();
+                        window.show_toast(&format!("Uninstalled {app_name}"));
+                    }
+                    Err(LooseleafError::Cancelled) => {
+                        if let (Ok(reload_paths), Some(selected_id)) = (
+                            LooseleafPaths::from_xdg(),
+                            window.imp().selected_app_id.borrow().clone(),
+                        ) {
+                            window.refresh_inspector_for_app(&reload_paths, &selected_id);
+                        } else {
+                            window.sync_inspector_action_sensitivity();
+                        }
+                        window.show_toast("Administrator authentication cancelled");
+                    }
+                    Err(err) => {
+                        window.reload_library();
+                        window.show_toast(&err.to_string());
+                    }
+                }
+            },
+        );
     }
 
     fn set_apparmor_busy(&self, busy: bool) {
@@ -502,16 +679,19 @@ impl LooseleafWindow {
         if busy {
             imp.inspector_apparmor_apply_button.set_sensitive(false);
             imp.inspector_apparmor_remove_button.set_sensitive(false);
+            self.sync_inspector_action_sensitivity();
         } else if let (Ok(paths), Some(app_id)) = (
             LooseleafPaths::from_xdg(),
             imp.selected_app_id.borrow().clone(),
         ) {
             self.refresh_inspector_for_app(&paths, &app_id);
+        } else {
+            self.sync_inspector_action_sensitivity();
         }
     }
 
     fn trigger_selected_apparmor_apply(&self) {
-        if self.imp().apparmor_busy.get() {
+        if self.is_selected_app_mutation_busy() {
             return;
         }
         let Some((paths, manifest)) = self.selected_app_context() else {
@@ -527,7 +707,7 @@ impl LooseleafWindow {
     }
 
     fn confirm_selected_apparmor_remove(&self) {
-        if self.imp().apparmor_busy.get() {
+        if self.is_selected_app_mutation_busy() {
             return;
         }
         let Some((paths, manifest)) = self.selected_app_context() else {
@@ -553,7 +733,7 @@ impl LooseleafWindow {
                 #[weak(rename_to = window)]
                 self,
                 move |_, response| {
-                    if response == "remove" && !window.imp().apparmor_busy.get() {
+                    if response == "remove" && !window.is_selected_app_mutation_busy() {
                         window.run_apparmor_task(
                             paths.clone(),
                             manifest.clone(),
@@ -601,6 +781,14 @@ impl LooseleafWindow {
 
     /// Opens the installation sheet initialized from `path` using background inspection and install.
     pub fn open_install_dialog_for_path(&self, path: PathBuf) {
+        self.open_install_dialog_for_path_with_target(path, None);
+    }
+
+    fn open_install_dialog_for_path_with_target(
+        &self,
+        path: PathBuf,
+        explicit_update_app_id: Option<String>,
+    ) {
         let source_label = path_display_name(&path);
 
         let paths = match LooseleafPaths::from_xdg() {
@@ -637,7 +825,14 @@ impl LooseleafWindow {
             }
         ));
 
-        spawn_inspect_worker(&dialog, &paths, path, &cancel_token, &active_session);
+        spawn_inspect_worker(
+            &dialog,
+            &paths,
+            path,
+            explicit_update_app_id,
+            &cancel_token,
+            &active_session,
+        );
 
         dialog.connect_submit(glib::clone!(
             #[weak(rename_to = window)]
@@ -671,7 +866,7 @@ impl LooseleafWindow {
             .activate(glib::clone!(
                 #[weak(rename_to = window)]
                 self,
-                move |_, _, _| window.open_file_chooser()
+                move |_, _, _| window.open_file_chooser_with_target(None)
             ))
             .build();
 
@@ -679,11 +874,55 @@ impl LooseleafWindow {
             .activate(glib::clone!(
                 #[weak(rename_to = window)]
                 self,
-                move |_, _, _| window.open_folder_chooser()
+                move |_, _, _| window.open_folder_chooser_with_target(None)
             ))
             .build();
 
-        self.add_action_entries([install_file, install_folder]);
+        let update_selected_file = gio::ActionEntry::builder("update-selected-file")
+            .activate(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_, _, _| window.start_update_file_chooser()
+            ))
+            .build();
+
+        let update_selected_folder = gio::ActionEntry::builder("update-selected-folder")
+            .activate(glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_, _, _| window.start_update_folder_chooser()
+            ))
+            .build();
+
+        self.add_action_entries([
+            install_file,
+            install_folder,
+            update_selected_file,
+            update_selected_folder,
+        ]);
+    }
+
+    fn selected_update_target(&self) -> Option<UpdateChooserTarget> {
+        if self.is_selected_app_mutation_busy() {
+            return None;
+        }
+        let (_, manifest) = self.selected_app_context()?;
+        Some(UpdateChooserTarget {
+            app_id: manifest.app_id,
+            app_name: manifest.name,
+        })
+    }
+
+    fn start_update_file_chooser(&self) {
+        if let Some(target) = self.selected_update_target() {
+            self.open_file_chooser_with_target(Some(target));
+        }
+    }
+
+    fn start_update_folder_chooser(&self) {
+        if let Some(target) = self.selected_update_target() {
+            self.open_folder_chooser_with_target(Some(target));
+        }
     }
 
     fn setup_drop_target(&self) {
@@ -736,7 +975,7 @@ impl LooseleafWindow {
             .add_controller(drop_target);
     }
 
-    fn open_file_chooser(&self) {
+    fn open_file_chooser_with_target(&self, update_target: Option<UpdateChooserTarget>) {
         let supported_filter = build_file_filter(
             "Supported Applications & Archives",
             &[APPIMAGE_PATTERNS, ARCHIVE_PATTERNS],
@@ -751,8 +990,14 @@ impl LooseleafWindow {
         filters.append(&archive_filter);
         filters.append(&all_files_filter);
 
+        let title = update_target.as_ref().map_or_else(
+            || "Install Application File or Archive".to_owned(),
+            |target| format!("Update {} from File or Archive", target.app_name),
+        );
+        let target_app_id = update_target.map(|target| target.app_id);
+
         let file_dialog = gtk4::FileDialog::builder()
-            .title("Install Application File or Archive")
+            .title(title)
             .modal(true)
             .filters(&filters)
             .default_filter(&supported_filter)
@@ -764,16 +1009,19 @@ impl LooseleafWindow {
             glib::clone!(
                 #[weak(rename_to = window)]
                 self,
-                move |result| window.handle_chooser_result(result, "file")
+                move |result| window.handle_chooser_result(result, "file", target_app_id)
             ),
         );
     }
 
-    fn open_folder_chooser(&self) {
-        let file_dialog = gtk4::FileDialog::builder()
-            .title("Install Application Folder")
-            .modal(true)
-            .build();
+    fn open_folder_chooser_with_target(&self, update_target: Option<UpdateChooserTarget>) {
+        let title = update_target.as_ref().map_or_else(
+            || "Install Application Folder".to_owned(),
+            |target| format!("Update {} from Folder", target.app_name),
+        );
+        let target_app_id = update_target.map(|target| target.app_id);
+
+        let file_dialog = gtk4::FileDialog::builder().title(title).modal(true).build();
 
         file_dialog.select_folder(
             Some(self),
@@ -781,16 +1029,21 @@ impl LooseleafWindow {
             glib::clone!(
                 #[weak(rename_to = window)]
                 self,
-                move |result| window.handle_chooser_result(result, "folder")
+                move |result| window.handle_chooser_result(result, "folder", target_app_id)
             ),
         );
     }
 
-    fn handle_chooser_result(&self, result: Result<gio::File, glib::Error>, item_kind: &str) {
+    fn handle_chooser_result(
+        &self,
+        result: Result<gio::File, glib::Error>,
+        item_kind: &str,
+        explicit_update_app_id: Option<String>,
+    ) {
         match result {
             Ok(file) => {
                 if let Some(path) = file.path() {
-                    self.open_install_dialog_for_path(path);
+                    self.open_install_dialog_for_path_with_target(path, explicit_update_app_id);
                 } else {
                     self.show_toast("Only local files or folders can be installed.");
                 }
@@ -807,6 +1060,7 @@ fn spawn_inspect_worker(
     dialog: &LooseleafInstallDialog,
     paths: &LooseleafPaths,
     path: PathBuf,
+    explicit_update_app_id: Option<String>,
     cancel_token: &Rc<RefCell<CancelToken>>,
     active_session: &Rc<RefCell<Option<ActiveInstallSession>>>,
 ) {
@@ -818,14 +1072,25 @@ fn spawn_inspect_worker(
 
     spawn_worker(
         move |report| {
-            Box::new(inspect_package(
-                &worker_paths,
-                &path,
-                &worker_cancel,
-                &|message| {
-                    report(message.to_owned());
+            let result = explicit_update_app_id.as_deref().map_or_else(
+                || {
+                    inspect_package(&worker_paths, &path, &worker_cancel, &|message| {
+                        report(message.to_owned());
+                    })
                 },
-            ))
+                |target_app_id| {
+                    inspect_package_for_update(
+                        &worker_paths,
+                        &path,
+                        target_app_id,
+                        &worker_cancel,
+                        &|message| {
+                            report(message.to_owned());
+                        },
+                    )
+                },
+            );
+            Box::new(result)
         },
         move |event| {
             let Some(dialog) = dialog_weak.upgrade() else {
@@ -939,6 +1204,55 @@ fn spawn_install_worker(
             }
         },
     );
+}
+
+fn build_uninstall_alert_dialog(plan: &UninstallPlan) -> adw::AlertDialog {
+    let body = if plan.requires_apparmor_removal {
+        "Looseleaf will ask for administrator authentication to remove the AppArmor profile and permanently delete the managed files listed below. Application data in your home config and cache folders will not be touched."
+    } else {
+        "Looseleaf will permanently delete the managed files listed below. Application data in your home config and cache folders will not be touched."
+    };
+
+    let dialog = adw::AlertDialog::builder()
+        .heading(format!("Uninstall {}?", plan.app_name))
+        .body(body)
+        .build();
+
+    if !plan.artifacts.is_empty() {
+        let list_box = gtk4::ListBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .build();
+        for artifact in &plan.artifacts {
+            let row = adw::ActionRow::builder()
+                .title(artifact.kind.label())
+                .subtitle(display_path_with_tilde(&artifact.path))
+                .use_markup(false)
+                .activatable(false)
+                .build();
+            list_box.append(&row);
+        }
+        dialog.set_extra_child(Some(&list_box));
+    }
+
+    dialog.add_responses(&[("cancel", "Cancel"), ("uninstall", "Uninstall")]);
+    dialog.set_response_appearance("uninstall", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog
+}
+
+fn display_path_with_tilde(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+        && let Ok(rel) = path.strip_prefix(Path::new(&home))
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_owned();
+        }
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
 }
 
 fn format_app_meta(manifest: &AppManifest) -> String {

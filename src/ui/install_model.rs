@@ -186,6 +186,15 @@ impl InstallDialogStage {
     }
 }
 
+/// Whether an update target was auto-detected or explicitly chosen by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTargetOrigin {
+    /// Auto-detected during inspection via smart-match heuristics.
+    SmartMatch,
+    /// Explicitly locked to the application whose Update action was clicked.
+    ExplicitUpdate,
+}
+
 /// Existing managed application matched during package inspection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingAppMatch {
@@ -193,6 +202,8 @@ pub struct ExistingAppMatch {
     pub app_id: String,
     /// Human-readable display name of the installed application.
     pub display_name: String,
+    /// Whether this target came from smart-match heuristics or an explicit Update button.
+    pub origin: UpdateTargetOrigin,
 }
 
 /// Whether submitting the dialog installs a new entry or updates a matched one.
@@ -516,6 +527,9 @@ impl InstallFormState {
         let Some(matched) = self.existing_match.clone() else {
             return;
         };
+        if matched.origin == UpdateTargetOrigin::ExplicitUpdate {
+            return;
+        }
 
         self.target_mode = match self.target_mode {
             InstallTargetMode::NewInstall => {
@@ -1276,6 +1290,7 @@ mod tests {
         draft.existing_match = Some(ExistingAppMatch {
             app_id: "antigravity".to_owned(),
             display_name: "Antigravity".to_owned(),
+            origin: UpdateTargetOrigin::SmartMatch,
         });
 
         let mut form = InstallFormState::from_draft(&draft);
@@ -1285,6 +1300,7 @@ mod tests {
             InstallTargetMode::UpdateExisting(ExistingAppMatch {
                 app_id: "antigravity".to_owned(),
                 display_name: "Antigravity".to_owned(),
+                origin: UpdateTargetOrigin::SmartMatch,
             })
         );
 
@@ -1497,6 +1513,38 @@ mod tests {
         assert!(
             !form.set_custom_executable(&link_inside),
             "Escaping symlink inside browse_root must be rejected"
+        );
+    }
+
+    #[test]
+    fn explicit_update_target_cannot_toggle_to_new_install() {
+        let mut draft = sample_draft(InstallPackageKind::Archive, "NewRelease");
+        draft.detected_preset.selected_executable = Some("new-bin".to_owned());
+        draft.existing_match = Some(ExistingAppMatch {
+            app_id: "antigravity".to_owned(),
+            display_name: "Antigravity".to_owned(),
+            origin: UpdateTargetOrigin::ExplicitUpdate,
+        });
+        let mut saved_preset = draft.detected_preset.clone();
+        saved_preset.app_name = "Antigravity".to_owned();
+        saved_preset.launch_arguments_text = "--ozone-platform=wayland".to_owned();
+        draft.existing_preset = Some(saved_preset);
+
+        let mut form = InstallFormState::from_draft(&draft);
+        form.toggle_target_mode();
+
+        assert_eq!(
+            form.target_mode,
+            InstallTargetMode::UpdateExisting(ExistingAppMatch {
+                app_id: "antigravity".to_owned(),
+                display_name: "Antigravity".to_owned(),
+                origin: UpdateTargetOrigin::ExplicitUpdate,
+            })
+        );
+        assert_eq!(form.fields.app_name, "Antigravity");
+        assert_eq!(
+            form.fields.launch_arguments_text,
+            "--ozone-platform=wayland"
         );
     }
 }

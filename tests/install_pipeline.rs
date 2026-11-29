@@ -14,8 +14,13 @@ use zip::write::SimpleFileOptions;
 
 use looseleaf::LooseleafError;
 use looseleaf::app_service::apparmor::{inspect_installed_app_apparmor, launch_installed_app};
-use looseleaf::app_service::inspect::{StagedInspection, inspect_package};
+use looseleaf::app_service::inspect::{
+    StagedInspection, inspect_package, inspect_package_for_update,
+};
 use looseleaf::app_service::install::{InstallOutcome, execute_install};
+use looseleaf::app_service::uninstall::{
+    UninstallArtifactKind, build_uninstall_plan, execute_uninstall,
+};
 use looseleaf::core::apparmor::{AppArmorAbi, AppArmorTargetResolution};
 use looseleaf::core::cli_wrapper::parse_wrapper_owner;
 use looseleaf::core::types::{
@@ -28,7 +33,7 @@ use looseleaf::platform::paths::LooseleafPaths;
 use looseleaf::platform::store::{load_all_manifests, write_manifest_atomic};
 use looseleaf::ui::install_model::{
     AppImagePayloadMode, EXISTING_ICON_ID, EnvironmentVariableEntry, InstallFormState,
-    InstallPackageKind, InstallRequest, InstallTargetMode, SourceFileAction,
+    InstallPackageKind, InstallRequest, InstallTargetMode, SourceFileAction, UpdateTargetOrigin,
 };
 
 struct TestEnv {
@@ -1294,4 +1299,226 @@ fn filters_restricted_mime_handlers_and_uses_private_modes_for_user_files() {
     assert_eq!(symlink_mode(&env.desktop_file("handler-app")), 0o600);
     assert_eq!(symlink_mode(&env.icon_file("handler-app.png")), 0o600);
     assert_eq!(symlink_mode(&env.cli_file("handler-app")), 0o700);
+}
+
+#[test]
+fn explicit_update_targets_chosen_app_even_with_different_package_name() {
+    let env = TestEnv::new();
+    let v1_dir = env.root.join("OriginalTool-1.0");
+    write_exec(&v1_dir.join("original-bin"), build_minimal_elf64_exec());
+    fs::write(v1_dir.join("original.png"), build_fake_png(128, 128, 1)).expect("Write icon");
+
+    let installed = env
+        .install_with(&v1_dir, |form| {
+            form.set_app_name("My Custom Tool".to_owned());
+            form.source_action = SourceFileAction::CopyKeepOriginal;
+            form.fields.launch_arguments_text = "--flag-v1".to_owned();
+            form.fields
+                .environment_variables
+                .push(EnvironmentVariableEntry {
+                    key: "TOOL_MODE".to_owned(),
+                    value: "custom".to_owned(),
+                });
+            form.set_cli_symlink_name("mytool".to_owned());
+        })
+        .expect("Initial install succeeds");
+    assert_eq!(installed.app_id, "my-custom-tool");
+
+    let v2_tar = env.root.join("completely-renamed-release-2.0.tar.gz");
+    write_tar_gz(
+        &v2_tar,
+        &[
+            TarEntry::File("pkg/original-bin", &build_minimal_elf64_exec(), 0o755),
+            TarEntry::File("pkg/new-icon.png", &build_fake_png(256, 256, 2), 0o644),
+        ],
+    );
+
+    let staged =
+        inspect_package_for_update(&env.paths, &v2_tar, &installed.app_id, &env.cancel, &|_| {})
+            .expect("Explicit update inspection succeeds");
+
+    let matched = staged
+        .draft
+        .existing_match
+        .as_ref()
+        .expect("Explicit target must populate existing_match");
+    assert_eq!(matched.app_id, "my-custom-tool");
+    assert_eq!(matched.origin, UpdateTargetOrigin::ExplicitUpdate);
+    assert_eq!(
+        staged
+            .draft
+            .existing_preset
+            .as_ref()
+            .and_then(|preset| preset.notice_message.as_deref()),
+        None
+    );
+
+    let mut form = InstallFormState::from_draft(&staged.draft);
+    form.toggle_target_mode();
+    assert!(matches!(
+        form.target_mode,
+        InstallTargetMode::UpdateExisting(_)
+    ));
+
+    let request = form.validate().expect("Update form validates");
+    let outcome = env
+        .install(&request, &staged)
+        .expect("Explicit update commits");
+    assert!(outcome.was_update);
+    assert_eq!(outcome.app_id, "my-custom-tool");
+    assert_eq!(load_all_manifests(&env.paths).len(), 1);
+
+    let updated = env.read_manifest("my-custom-tool");
+    assert_eq!(updated.name, "My Custom Tool");
+    assert_eq!(updated.launch.arguments, vec!["--flag-v1"]);
+    assert_eq!(
+        updated.launch.env.get("TOOL_MODE").map(String::as_str),
+        Some("custom")
+    );
+    assert_eq!(updated.desktop.cli_symlink_name.as_deref(), Some("mytool"));
+    assert_eq!(
+        updated.source_origin_name,
+        "completely-renamed-release-2.0.tar.gz"
+    );
+}
+
+#[test]
+fn explicit_update_warns_when_package_matches_another_installed_app() {
+    let env = TestEnv::new();
+
+    let alpha_dir = env.root.join("AlphaApp-1.0");
+    write_exec(&alpha_dir.join("alpha"), build_minimal_elf64_exec());
+    let alpha = env
+        .install_with(&alpha_dir, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+        })
+        .expect("Install Alpha");
+
+    let beta_dir = env.root.join("BetaApp-1.0");
+    write_exec(&beta_dir.join("beta"), build_minimal_elf64_exec());
+    env.install_with(&beta_dir, |f| {
+        f.source_action = SourceFileAction::CopyKeepOriginal;
+    })
+    .expect("Install Beta");
+
+    let beta_v2_dir = env.root.join("BetaApp-2.0");
+    write_exec(&beta_v2_dir.join("beta"), build_minimal_elf64_exec());
+
+    let staged = inspect_package_for_update(
+        &env.paths,
+        &beta_v2_dir,
+        &alpha.app_id,
+        &env.cancel,
+        &|_| {},
+    )
+    .expect("Explicit update inspection succeeds even on mismatch");
+
+    let matched = staged
+        .draft
+        .existing_match
+        .as_ref()
+        .expect("Explicit target stays locked to Alpha");
+    assert_eq!(matched.app_id, alpha.app_id);
+    assert_eq!(matched.origin, UpdateTargetOrigin::ExplicitUpdate);
+
+    let notice = staged
+        .draft
+        .existing_preset
+        .as_ref()
+        .and_then(|preset| preset.notice_message.as_deref())
+        .expect("Mismatch notice should be surfaced");
+    assert!(notice.contains("BetaApp"));
+    assert!(notice.contains("AlphaApp"));
+
+    let form = InstallFormState::from_draft(&staged.draft);
+    assert!(
+        form.validate().is_ok(),
+        "Mismatch notice must remain non-blocking"
+    );
+}
+
+#[test]
+fn explicit_update_rejects_missing_target_without_leaving_staging() {
+    let env = TestEnv::new();
+    let pkg_dir = env.root.join("SomeApp-1.0");
+    write_exec(&pkg_dir.join("someapp"), build_minimal_elf64_exec());
+
+    let err =
+        inspect_package_for_update(&env.paths, &pkg_dir, "does-not-exist", &env.cancel, &|_| {})
+            .expect_err("Missing target app must return error");
+    assert!(err.to_string().contains("does-not-exist"));
+    assert!(!env.paths.staging_dir.exists());
+}
+
+#[test]
+fn uninstall_removes_only_owned_artifacts_and_preserves_other_apps_and_user_data() {
+    let env = TestEnv::new();
+
+    let first_app_dir = env.root.join("AppOne-1.0");
+    write_exec(&first_app_dir.join("appone"), build_minimal_elf64_exec());
+    fs::write(first_app_dir.join("appone.png"), build_fake_png(64, 64, 1)).expect("Write icon 1");
+    let first_app = env
+        .install_with(&first_app_dir, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+            f.set_cli_symlink_name("app-one-cli".to_owned());
+        })
+        .expect("Install AppOne");
+
+    let second_app_dir = env.root.join("AppTwo-1.0");
+    write_exec(&second_app_dir.join("apptwo"), build_minimal_elf64_exec());
+    fs::write(second_app_dir.join("apptwo.png"), build_fake_png(64, 64, 2)).expect("Write icon 2");
+    let second_app = env
+        .install_with(&second_app_dir, |f| {
+            f.source_action = SourceFileAction::CopyKeepOriginal;
+            f.set_cli_symlink_name("app-two-cli".to_owned());
+        })
+        .expect("Install AppTwo");
+
+    let foreign_cli = env.cli_file("user-script");
+    fs::write(&foreign_cli, "#!/bin/sh\necho keep me\n").expect("Write foreign CLI");
+
+    let user_config_file = env.root.join("home/.config/appone/settings.json");
+    fs::create_dir_all(user_config_file.parent().expect("Config parent"))
+        .expect("Create config dir");
+    fs::write(&user_config_file, r#"{"theme":"dark"}"#).expect("Write user config");
+
+    let manifest_first = env.read_manifest(&first_app.app_id);
+    let plan = build_uninstall_plan(&env.paths, &manifest_first).expect("Build uninstall plan");
+    assert!(!plan.requires_apparmor_removal);
+    assert_eq!(plan.cli_command_name.as_deref(), Some("app-one-cli"));
+    assert!(
+        plan.artifacts
+            .iter()
+            .any(|item| item.kind == UninstallArtifactKind::ApplicationDirectory)
+    );
+    assert!(
+        plan.artifacts
+            .iter()
+            .any(|item| item.kind == UninstallArtifactKind::DesktopEntry)
+    );
+    assert!(
+        plan.artifacts
+            .iter()
+            .any(|item| item.kind == UninstallArtifactKind::ManagedIcon)
+    );
+    assert!(
+        plan.artifacts
+            .iter()
+            .any(|item| item.kind == UninstallArtifactKind::CliCommand)
+    );
+
+    execute_uninstall(&env.paths, &plan).expect("Uninstall AppOne succeeds");
+
+    assert!(!env.app_file(&first_app.app_id).exists());
+    assert!(!env.desktop_file(&first_app.app_id).exists());
+    assert!(!env.icon_file("appone.png").exists());
+    assert!(!env.icon_file(&format!("{}.png", first_app.app_id)).exists());
+    assert!(env.cli_file("app-one-cli").symlink_metadata().is_err());
+
+    // AppTwo, foreign CLI scripts, and user config data remain completely untouched.
+    assert!(env.app_file(&second_app.app_id).is_dir());
+    assert!(env.desktop_file(&second_app.app_id).is_file());
+    assert!(env.cli_file("app-two-cli").symlink_metadata().is_ok());
+    assert!(foreign_cli.is_file());
+    assert!(user_config_file.is_file());
 }

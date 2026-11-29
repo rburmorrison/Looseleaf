@@ -32,7 +32,8 @@ use crate::platform::store::{create_staging_dir, load_all_manifests};
 use crate::ui::install_model::{
     AppImagePayloadMode, EXISTING_ICON_ID, EnvironmentVariableEntry, ExecutableCandidate,
     ExistingAppArmorDiskProfile, ExistingAppMatch, FALLBACK_ICON_ID, IconCandidate, IconSource,
-    InstallFormPreset, InstallInspectionDraft, InstallPackageKind, format_launch_arguments,
+    InstallFormPreset, InstallInspectionDraft, InstallPackageKind, UpdateTargetOrigin,
+    format_launch_arguments,
 };
 
 /// Completed inspection result holding the UI draft and ephemeral staging directory.
@@ -101,9 +102,51 @@ pub fn inspect_package(
     cancel: &CancelToken,
     on_progress: &dyn Fn(&str),
 ) -> Result<StagedInspection, LooseleafError> {
+    inspect_package_internal(paths, source_path, None, cancel, on_progress)
+}
+
+/// Passively inspects `source_path` and locks the resulting draft to update `target_app_id`.
+///
+/// # Errors
+///
+/// Returns [`LooseleafError`] if `target_app_id` is not installed, `source_path` cannot be
+/// opened or is unsupported or unsafe, or inspection is cancelled.
+pub fn inspect_package_for_update(
+    paths: &LooseleafPaths,
+    source_path: &Path,
+    target_app_id: &str,
+    cancel: &CancelToken,
+    on_progress: &dyn Fn(&str),
+) -> Result<StagedInspection, LooseleafError> {
+    inspect_package_internal(paths, source_path, Some(target_app_id), cancel, on_progress)
+}
+
+fn inspect_package_internal(
+    paths: &LooseleafPaths,
+    source_path: &Path,
+    explicit_target_app_id: Option<&str>,
+    cancel: &CancelToken,
+    on_progress: &dyn Fn(&str),
+) -> Result<StagedInspection, LooseleafError> {
     if cancel.is_cancelled() {
         return Err(LooseleafError::Cancelled);
     }
+
+    let installed_manifests = load_all_manifests(paths);
+    let explicit_target = if let Some(target_id) = explicit_target_app_id {
+        let found = installed_manifests
+            .iter()
+            .find(|manifest| manifest.app_id == target_id)
+            .cloned()
+            .ok_or_else(|| {
+                LooseleafError::Message(format!(
+                    "Installed application “{target_id}” is no longer available to update."
+                ))
+            })?;
+        Some(found)
+    } else {
+        None
+    };
 
     let metadata = fs::metadata(source_path)?;
     let source_display_name = path_display_name(source_path);
@@ -133,7 +176,6 @@ pub fn inspect_package(
         &derived_meta,
     );
 
-    let installed_manifests = load_all_manifests(paths);
     draft.existing_app_ids = installed_manifests
         .iter()
         .map(|manifest| manifest.app_id.clone())
@@ -145,10 +187,37 @@ pub fn inspect_package(
         startup_wm_class: (!derived_meta.startup_wm_class.is_empty())
             .then_some(derived_meta.startup_wm_class),
     };
-    let existing_manifest = find_existing_app_match(&match_query, &installed_manifests).cloned();
-    if let Some(manifest) = &existing_manifest {
-        apply_existing_match_to_draft(paths, manifest, &mut draft);
-    }
+    let detected_match = find_existing_app_match(&match_query, &installed_manifests).cloned();
+
+    let existing_manifest = if let Some(target_manifest) = explicit_target {
+        let mismatch_notice = detected_match
+            .filter(|other| other.app_id != target_manifest.app_id)
+            .map(|other| {
+                format!(
+                    "This package appears to match “{}” instead of “{}”. Verify it is the right package before updating.",
+                    other.name, target_manifest.name
+                )
+            });
+        apply_existing_match_to_draft(
+            paths,
+            &target_manifest,
+            UpdateTargetOrigin::ExplicitUpdate,
+            mismatch_notice,
+            &mut draft,
+        );
+        Some(target_manifest)
+    } else {
+        if let Some(manifest) = &detected_match {
+            apply_existing_match_to_draft(
+                paths,
+                manifest,
+                UpdateTargetOrigin::SmartMatch,
+                None,
+                &mut draft,
+            );
+        }
+        detected_match
+    };
 
     cleanup_guard.disarm();
     Ok(StagedInspection {
@@ -431,6 +500,8 @@ fn build_icon_candidates(
 fn apply_existing_match_to_draft(
     paths: &LooseleafPaths,
     manifest: &AppManifest,
+    origin: UpdateTargetOrigin,
+    extra_notice: Option<String>,
     draft: &mut InstallInspectionDraft,
 ) {
     let mut selected_icon_id = draft.detected_preset.selected_icon_id.clone();
@@ -448,40 +519,13 @@ fn apply_existing_match_to_draft(
         EXISTING_ICON_ID.clone_into(&mut selected_icon_id);
     }
 
-    let mut notice_message = None;
-    let selected_executable = if draft.package_kind.shows_executable_selector() {
-        let saved_rel = manifest
-            .launch
-            .executable_relpath
-            .strip_prefix("payload/")
-            .unwrap_or(&manifest.launch.executable_relpath);
-        let safe_saved = sanitize_archive_relpath(Path::new(saved_rel)).ok();
+    let (selected_executable, exec_notice) = resolve_existing_executable(manifest, draft);
 
-        if let Some(rel) = safe_saved
-            && draft.browse_root.join(&rel).is_file()
-        {
-            let rel_str = rel.to_string_lossy().into_owned();
-            if !draft
-                .executable_candidates
-                .iter()
-                .any(|item| item.relative_path == rel_str)
-            {
-                let is_script = file_starts_with_shebang(&draft.browse_root.join(&rel));
-                draft.executable_candidates.push(ExecutableCandidate {
-                    relative_path: rel_str.clone(),
-                    display_label: format!("{rel_str} (Saved)"),
-                    is_script,
-                });
-            }
-            Some(rel_str)
-        } else {
-            notice_message = Some(format!(
-                "Previous executable “{saved_rel}” was not found in this release. Verify the new target."
-            ));
-            draft.detected_preset.selected_executable.clone()
-        }
-    } else {
-        draft.detected_preset.selected_executable.clone()
+    let notice_message = match (extra_notice, exec_notice) {
+        (Some(extra), Some(exec)) => Some(format!("{extra} {exec}")),
+        (Some(extra), None) => Some(extra),
+        (None, Some(exec)) => Some(exec),
+        (None, None) => None,
     };
 
     let appimage_mode = if manifest.package_kind == ManifestPackageKind::AppImageUnpacked
@@ -519,6 +563,7 @@ fn apply_existing_match_to_draft(
     draft.existing_match = Some(ExistingAppMatch {
         app_id: manifest.app_id.clone(),
         display_name: manifest.name.clone(),
+        origin,
     });
     draft.existing_preset = Some(InstallFormPreset {
         app_name: manifest.name.clone(),
@@ -540,6 +585,49 @@ fn apply_existing_match_to_draft(
         install_apparmor_profile: false,
         notice_message,
     });
+}
+
+fn resolve_existing_executable(
+    manifest: &AppManifest,
+    draft: &mut InstallInspectionDraft,
+) -> (Option<String>, Option<String>) {
+    if !draft.package_kind.shows_executable_selector() {
+        return (draft.detected_preset.selected_executable.clone(), None);
+    }
+
+    let saved_rel = manifest
+        .launch
+        .executable_relpath
+        .strip_prefix("payload/")
+        .unwrap_or(&manifest.launch.executable_relpath);
+    let safe_saved = sanitize_archive_relpath(Path::new(saved_rel)).ok();
+
+    if let Some(rel) = safe_saved
+        && draft.browse_root.join(&rel).is_file()
+    {
+        let rel_str = rel.to_string_lossy().into_owned();
+        if !draft
+            .executable_candidates
+            .iter()
+            .any(|item| item.relative_path == rel_str)
+        {
+            let is_script = file_starts_with_shebang(&draft.browse_root.join(&rel));
+            draft.executable_candidates.push(ExecutableCandidate {
+                relative_path: rel_str.clone(),
+                display_label: format!("{rel_str} (Saved)"),
+                is_script,
+            });
+        }
+        return (Some(rel_str), None);
+    }
+
+    let notice = format!(
+        "Previous executable “{saved_rel}” was not found in this release. Verify the new target."
+    );
+    (
+        draft.detected_preset.selected_executable.clone(),
+        Some(notice),
+    )
 }
 
 fn inspect_existing_apparmor_profile(

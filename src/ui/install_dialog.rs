@@ -10,8 +10,8 @@ use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::ui::install_model::{
     AppImagePayloadMode, CliCommandOrigin, EXISTING_ICON_ID, EnvironmentVariableEntry, IconSource,
     InstallDialogStage, InstallFormState, InstallInspectionDraft, InstallRequest,
-    InstallTargetMode, InstallValidationIssue, SourceFileAction, format_byte_size,
-    is_valid_cli_command,
+    InstallTargetMode, InstallValidationIssue, SourceFileAction, UpdateTargetOrigin,
+    format_byte_size, is_valid_cli_command,
 };
 use crate::ui::{
     build_file_filter, clear_box, connect_apparmor_preview_buttons, on_clicked,
@@ -988,12 +988,23 @@ impl LooseleafInstallDialog {
                 imp.submit_button.set_label("Update");
 
                 if stage_allows_configure {
-                    imp.smart_match_banner.set_title(&format!(
-                        "Matches installed app “{}”. Existing installation will be updated.",
-                        matched.display_name
-                    ));
-                    imp.smart_match_banner
-                        .set_button_label(Some("Install Separately"));
+                    match matched.origin {
+                        UpdateTargetOrigin::ExplicitUpdate => {
+                            imp.smart_match_banner.set_title(&format!(
+                                "Updating “{}”. Existing settings will be preserved.",
+                                matched.display_name
+                            ));
+                            imp.smart_match_banner.set_button_label(None);
+                        }
+                        UpdateTargetOrigin::SmartMatch => {
+                            imp.smart_match_banner.set_title(&format!(
+                                "Matches installed app “{}”. Existing installation will be updated.",
+                                matched.display_name
+                            ));
+                            imp.smart_match_banner
+                                .set_button_label(Some("Install Separately"));
+                        }
+                    }
                     imp.smart_match_banner.set_revealed(true);
                 }
             }

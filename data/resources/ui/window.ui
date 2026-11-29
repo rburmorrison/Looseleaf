@@ -103,13 +103,32 @@
                     </child>
 
                     <child>
-                      <object class="GtkButton" id="inspector_launch_button">
-                        <property name="label">Launch</property>
-                        <property name="halign">start</property>
-                        <style>
-                          <class name="suggested-action"/>
-                          <class name="pill"/>
-                        </style>
+                      <object class="GtkBox">
+                        <property name="orientation">horizontal</property>
+                        <property name="spacing">8</property>
+                        <child>
+                          <object class="GtkButton" id="inspector_launch_button">
+                            <property name="label">Launch</property>
+                            <property name="hexpand">true</property>
+                            <style>
+                              <class name="suggested-action"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwSplitButton" id="inspector_update_split_button">
+                            <property name="action-name">win.update-selected-file</property>
+                            <property name="menu-model">update_menu</property>
+                            <property name="tooltip-text">Update Application from File or Archive</property>
+                            <property name="dropdown-tooltip">More Update Options</property>
+                            <property name="child">
+                              <object class="AdwButtonContent">
+                                <property name="icon-name">view-refresh-symbolic</property>
+                                <property name="label">Update</property>
+                              </object>
+                            </property>
+                          </object>
+                        </child>
                       </object>
                     </child>
 
@@ -280,6 +299,42 @@
                 </property>
               </object>
             </property>
+            <child type="bottom">
+              <object class="GtkActionBar" id="inspector_bottom_bar">
+                <child type="start">
+                  <object class="GtkButton" id="inspector_open_folder_button">
+                    <property name="tooltip-text">Open Application Folder</property>
+                    <property name="child">
+                      <object class="AdwButtonContent">
+                        <property name="icon-name">folder-open-symbolic</property>
+                        <property name="label">Open Folder</property>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+                <child type="end">
+                  <object class="GtkBox">
+                    <property name="orientation">horizontal</property>
+                    <property name="spacing">8</property>
+                    <property name="valign">center</property>
+                    <child>
+                      <object class="AdwSpinner" id="inspector_uninstall_spinner">
+                        <property name="visible">false</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="inspector_uninstall_button">
+                        <property name="label">Uninstall…</property>
+                        <property name="tooltip-text">Uninstall Application</property>
+                        <style>
+                          <class name="destructive-action"/>
+                        </style>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+              </object>
+            </child>
           </object>
         </property>
 
@@ -495,6 +550,15 @@
       <item>
         <attribute name="label">Install Folder…</attribute>
         <attribute name="action">win.install-folder</attribute>
+      </item>
+    </section>
+  </menu>
+
+  <menu id="update_menu">
+    <section>
+      <item>
+        <attribute name="label">Update from Folder…</attribute>
+        <attribute name="action">win.update-selected-folder</attribute>
       </item>
     </section>
   </menu>
