@@ -162,8 +162,7 @@ fn walk_directory(
         let current_depth = entry.depth().saturating_sub(1);
         let rel_prefix = rel
             .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+            .map_or_default(|p| p.to_string_lossy().replace('\\', "/"));
         let is_exec_pruned = is_path_pruned(&rel_prefix, EXECUTABLE_PRUNED_DIRS);
         let is_icon_pruned = is_path_pruned(&rel_prefix, ICON_PRUNED_DIRS);
 

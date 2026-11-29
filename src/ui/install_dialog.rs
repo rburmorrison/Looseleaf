@@ -909,8 +909,7 @@ impl LooseleafInstallDialog {
             .form_state
             .borrow()
             .as_ref()
-            .map(|state| state.fields.environment_variables.clone())
-            .unwrap_or_default();
+            .map_or_default(|state| state.fields.environment_variables.clone());
 
         imp.env_list_row.set_visible(!entries.is_empty());
 

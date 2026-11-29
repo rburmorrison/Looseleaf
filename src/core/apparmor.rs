@@ -122,8 +122,7 @@ pub fn find_sandbox_sibling_elf(
 ) -> Option<String> {
     let sandbox_dir = Path::new(chrome_sandbox_relpath)
         .parent()
-        .map(|parent| parent.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default();
+        .map_or_default(|parent| parent.to_string_lossy().replace('\\', "/"));
 
     let mut matches: Vec<&str> = executables
         .iter()
@@ -131,8 +130,7 @@ pub fn find_sandbox_sibling_elf(
         .filter(|candidate| {
             let candidate_dir = Path::new(&candidate.relative_path)
                 .parent()
-                .map(|parent| parent.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
+                .map_or_default(|parent| parent.to_string_lossy().replace('\\', "/"));
             candidate_dir == sandbox_dir
         })
         .filter(|candidate| {

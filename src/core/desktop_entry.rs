@@ -187,8 +187,7 @@ pub fn parse_desktop_entry(
     let exec_basename = exec_raw.as_deref().and_then(extract_exec_basename);
     let desktop_id_stem = Path::new(source_relpath)
         .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|stem| stem.to_string_lossy().into_owned());
 
     Some(EmbeddedDesktopMetadata {
         source_relpath: source_relpath.to_owned(),
@@ -368,8 +367,7 @@ fn extract_exec_basename(exec_value: &str) -> Option<String> {
         let token = &tokens[index];
         let basename = Path::new(token)
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().into_owned());
 
         if index == 0 && basename == "env" {
             saw_env = true;

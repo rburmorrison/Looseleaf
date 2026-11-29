@@ -291,9 +291,7 @@ fn write_tar_gz(path: &Path, entries: &[TarEntry<'_>]) {
 
 fn write_single_file_zip(path: &Path, entry_name: &str, data: &[u8], mode: Option<u32>) {
     let mut zw = zip::ZipWriter::new(File::create(path).expect("Create zip"));
-    let opts = mode.map_or_else(SimpleFileOptions::default, |m| {
-        SimpleFileOptions::default().unix_permissions(m)
-    });
+    let opts = mode.map_or_default(|m| SimpleFileOptions::default().unix_permissions(m));
     zw.start_file(entry_name, opts).expect("Start zip entry");
     zw.write_all(data).expect("Write zip entry");
     zw.finish().expect("Finish zip");

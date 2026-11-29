@@ -328,13 +328,9 @@ pub fn derive_package_metadata(
     DerivedPackageMetadata {
         name,
         comment,
-        categories: best_desktop
-            .map(|d| d.categories.join(";"))
-            .unwrap_or_default(),
+        categories: best_desktop.map_or_default(|d| d.categories.join(";")),
         startup_wm_class,
-        mime_types: best_desktop
-            .map(|d| d.mime_types.clone())
-            .unwrap_or_default(),
+        mime_types: best_desktop.map_or_default(|d| d.mime_types.clone()),
         run_in_terminal: best_desktop.is_some_and(|d| d.terminal),
         desktop_id_stem: best_desktop
             .map(|d| d.desktop_id_stem.clone())
@@ -508,8 +504,7 @@ fn score_icon_candidate(
 
     let file_stem = Path::new(&candidate.virtual_relpath)
         .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|stem| stem.to_string_lossy().into_owned());
     let lower_stem = file_stem.to_ascii_lowercase();
     let lower_path = candidate.virtual_relpath.to_ascii_lowercase();
 
