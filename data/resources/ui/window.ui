@@ -5,6 +5,7 @@
 
   <template class="LooseleafWindow" parent="AdwApplicationWindow">
     <property name="title">Looseleaf</property>
+    <property name="icon-name">io.github.rburmorrison.Looseleaf</property>
     <property name="default-width">800</property>
     <property name="default-height">600</property>
     <property name="width-request">360</property>
@@ -364,8 +365,29 @@
                 </child>
 
                 <property name="title-widget">
-                  <object class="AdwWindowTitle">
-                    <property name="title">Looseleaf</property>
+                  <object class="GtkBox" id="header_title_box">
+                    <property name="orientation">horizontal</property>
+                    <property name="spacing">6</property>
+                    <property name="halign">center</property>
+                    <property name="valign">center</property>
+                    <child>
+                      <object class="GtkImage" id="header_app_icon">
+                        <property name="icon-name">io.github.rburmorrison.Looseleaf</property>
+                        <property name="pixel-size">24</property>
+                        <property name="accessible-role">presentation</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel" id="header_title_label">
+                        <property name="label">Looseleaf</property>
+                        <property name="single-line-mode">true</property>
+                        <property name="ellipsize">end</property>
+                        <style>
+                          <class name="title"/>
+                          <class name="header-title-label"/>
+                        </style>
+                      </object>
+                    </child>
                   </object>
                 </property>
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Looseleaf
+Comment=Install and manage AppImages, archives, and loose applications
+Exec=looseleaf %U
+Icon=io.github.rburmorrison.Looseleaf
+Terminal=false
+Categories=System;Utility;GTK;
+Keywords=AppImage;install;desktop;launcher;
+StartupNotify=true
+StartupWMClass=io.github.rburmorrison.Looseleaf

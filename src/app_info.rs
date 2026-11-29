@@ -15,6 +15,9 @@ pub const INSTALL_DIALOG_TEMPLATE_RESOURCE_PATH: &str =
 /// Resource URI path for the application stylesheet.
 pub const STYLE_RESOURCE_PATH: &str = "/io/github/rburmorrison/Looseleaf/style.css";
 
+/// Resource base path for bundled application icons discovered by `GtkIconTheme`.
+pub const ICON_THEME_RESOURCE_PATH: &str = "/io/github/rburmorrison/Looseleaf/icons";
+
 /// Resource URI path for the scalable full-color application icon.
 pub const APP_ICON_RESOURCE_PATH: &str =
     "/io/github/rburmorrison/Looseleaf/icons/scalable/apps/io.github.rburmorrison.Looseleaf.svg";
@@ -61,6 +64,12 @@ mod tests {
             .expect("Compiled window template resource should be valid UTF-8");
         assert!(xml.contains("LooseleafWindow"));
         assert!(xml.contains("No Applications Installed"));
+        assert!(xml.contains("id=\"header_app_icon\""));
+        assert!(
+            xml.contains(
+                "<property name=\"icon-name\">io.github.rburmorrison.Looseleaf</property>"
+            )
+        );
 
         let dialog_data = gio::resources_lookup_data(
             INSTALL_DIALOG_TEMPLATE_RESOURCE_PATH,

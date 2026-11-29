@@ -1,7 +1,7 @@
 use gtk4::{gdk, gio, glib, prelude::*};
 use libadwaita as adw;
 
-use crate::app_info::{APP_ID, STYLE_RESOURCE_PATH};
+use crate::app_info::{APP_ID, ICON_THEME_RESOURCE_PATH, STYLE_RESOURCE_PATH};
 use crate::platform::paths::LooseleafPaths;
 use crate::platform::store::sweep_stale_staging;
 use crate::ui::LooseleafWindow;
@@ -17,6 +17,7 @@ pub fn run_application() -> glib::ExitCode {
     register_application_actions(&application);
     application.set_accels_for_action("app.quit", &["<Control>q"]);
     application.connect_startup(|_| {
+        register_application_icon_theme();
         gtk4::Window::set_default_icon_name(APP_ID);
         load_application_css();
         if let Ok(paths) = LooseleafPaths::from_xdg() {
@@ -45,6 +46,12 @@ fn register_application_actions(application: &adw::Application) {
         .build();
 
     application.add_action_entries([quit, preferences, about]);
+}
+
+fn register_application_icon_theme() {
+    if let Some(display) = gdk::Display::default() {
+        gtk4::IconTheme::for_display(&display).add_resource_path(ICON_THEME_RESOURCE_PATH);
+    }
 }
 
 fn load_application_css() {
