@@ -9,12 +9,12 @@ use libadwaita as adw;
 use crate::LooseleafError;
 use crate::app_service::apparmor::{
     InstalledAppAppArmorSummary, apply_apparmor_profile_for_installed_app,
-    inspect_installed_app_apparmor, launch_installed_app,
-    remove_apparmor_profile_for_installed_app,
+    inspect_installed_app_apparmor, remove_apparmor_profile_for_installed_app,
 };
 use crate::app_service::edit::{execute_edit, inspect_installed_app_for_edit};
 use crate::app_service::inspect::{inspect_package, inspect_package_for_update};
 use crate::app_service::install::execute_install;
+use crate::app_service::launch::{LaunchOutcome, launch_installed_app};
 use crate::app_service::uninstall::{UninstallPlan, build_uninstall_plan, execute_uninstall};
 use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::core::heuristics::path_display_name;
@@ -31,8 +31,9 @@ use crate::ui::install_model::{
 };
 use crate::ui::{
     LibraryViewState, LooseleafInstallDialog, WorkerEvent, build_file_filter,
-    connect_apparmor_preview_buttons, on_clicked, set_image_from_path_or_fallback, show_toast,
-    spawn_oneshot, spawn_worker, update_apparmor_preview_label,
+    connect_apparmor_preview_buttons, on_clicked, present_launch_failure_dialog,
+    set_image_from_path_or_fallback, show_toast, spawn_oneshot, spawn_worker,
+    update_apparmor_preview_label,
 };
 
 const APPIMAGE_PATTERNS: &[&str] = &["*.AppImage", "*.appimage"];
@@ -389,9 +390,7 @@ impl LooseleafWindow {
         let launch_manifest = manifest.clone();
         let launch_paths = paths.clone();
         on_clicked(&launch_button, self, move |window| {
-            if let Err(err) = launch_installed_app(&launch_paths, &launch_manifest) {
-                window.show_toast(&err.to_string());
-            }
+            window.trigger_app_launch(launch_paths.clone(), launch_manifest.clone());
         });
         row.add_suffix(&launch_button);
 
@@ -567,9 +566,26 @@ impl LooseleafWindow {
         let Some((paths, manifest)) = self.selected_app_context() else {
             return;
         };
-        if let Err(err) = launch_installed_app(&paths, &manifest) {
-            self.show_toast(&err.to_string());
-        }
+        self.trigger_app_launch(paths, manifest);
+    }
+
+    fn trigger_app_launch(&self, paths: LooseleafPaths, manifest: AppManifest) {
+        let weak = self.downgrade();
+        spawn_oneshot(
+            move || launch_installed_app(&paths, &manifest),
+            move |result| {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(LaunchOutcome::Running) => {}
+                    Ok(LaunchOutcome::FailedEarly(report)) => {
+                        present_launch_failure_dialog(&window, &report);
+                    }
+                    Err(err) => window.show_toast(&err.to_string()),
+                }
+            },
+        );
     }
 
     fn open_selected_app_folder(&self) {

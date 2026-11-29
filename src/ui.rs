@@ -9,6 +9,8 @@ use adw::prelude::*;
 use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 
+use crate::app_service::launch::LaunchFailureReport;
+
 pub use application::run_application;
 pub use install_dialog::LooseleafInstallDialog;
 pub use window::LooseleafWindow;
@@ -245,6 +247,116 @@ pub(crate) fn present_apparmor_preview_dialog(
             if !copied_text.is_empty() {
                 dialog.clipboard().set_text(&copied_text);
                 show_toast(&toast_overlay, "Copied AppArmor profile to clipboard");
+            }
+        }
+    ));
+
+    dialog.present(Some(parent));
+}
+
+pub(crate) fn present_launch_failure_dialog(
+    parent: &impl IsA<gtk4::Widget>,
+    report: &LaunchFailureReport,
+) {
+    let dialog = adw::Dialog::builder()
+        .title("Launch Failed")
+        .content_width(680)
+        .content_height(360)
+        .build();
+
+    let copy_button = gtk4::Button::builder()
+        .tooltip_text("Copy Error Output")
+        .css_classes(["flat"])
+        .sensitive(!report.output.is_empty())
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("edit-copy-symbolic")
+                .label("Copy")
+                .build(),
+        )
+        .build();
+
+    let header_bar = adw::HeaderBar::builder()
+        .title_widget(&adw::WindowTitle::new(
+            "Launch Failed",
+            &report.status_subtitle(),
+        ))
+        .build();
+    header_bar.pack_start(&copy_button);
+
+    let summary_label = gtk4::Label::builder()
+        .label(report.summary_sentence())
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+
+    let body = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    body.append(&summary_label);
+
+    if report.output.is_empty() {
+        let empty_label = gtk4::Label::builder()
+            .label("The application did not print any error output.")
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["dim-label"])
+            .build();
+        body.append(&empty_label);
+    } else {
+        let output_label = gtk4::Label::builder()
+            .label(&report.output)
+            .selectable(true)
+            .wrap(false)
+            .xalign(0.0)
+            .yalign(0.0)
+            .hexpand(true)
+            .css_classes(["monospace", "launch-output-text"])
+            .build();
+
+        let scrolled = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vexpand(true)
+            .css_classes(["launch-output-scroll"])
+            .child(&output_label)
+            .build();
+        body.append(&scrolled);
+
+        if report.output_truncated {
+            let truncated_note = gtk4::Label::builder()
+                .label("Showing the first 32 KiB of output.")
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(["dim-label", "caption"])
+                .build();
+            body.append(&truncated_note);
+        }
+    }
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header_bar);
+    toolbar_view.set_content(Some(&body));
+
+    let toast_overlay = adw::ToastOverlay::new();
+    toast_overlay.set_child(Some(&toolbar_view));
+    dialog.set_child(Some(&toast_overlay));
+
+    let copied_text = report.output.clone();
+    copy_button.connect_clicked(glib::clone!(
+        #[weak]
+        dialog,
+        #[weak]
+        toast_overlay,
+        move |_| {
+            if !copied_text.is_empty() {
+                dialog.clipboard().set_text(&copied_text);
+                show_toast(&toast_overlay, "Copied error output to clipboard");
             }
         }
     ));

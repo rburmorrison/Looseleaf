@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 
 use looseleaf::LooseleafError;
-use looseleaf::app_service::apparmor::{inspect_installed_app_apparmor, launch_installed_app};
+use looseleaf::app_service::apparmor::inspect_installed_app_apparmor;
 use looseleaf::app_service::edit::{
     EditOutcome, StagedEditInspection, execute_edit, inspect_installed_app_for_edit,
 };
@@ -21,6 +21,7 @@ use looseleaf::app_service::inspect::{
     StagedInspection, inspect_package, inspect_package_for_update,
 };
 use looseleaf::app_service::install::{InstallOutcome, execute_install};
+use looseleaf::app_service::launch::launch_installed_app;
 use looseleaf::app_service::uninstall::{
     UninstallArtifactKind, build_uninstall_plan, execute_uninstall,
 };

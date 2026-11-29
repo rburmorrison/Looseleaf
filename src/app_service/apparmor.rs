@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use walkdir::WalkDir;
 
@@ -196,51 +195,6 @@ pub fn remove_apparmor_profile_for_installed_app(
     updated.apparmor = None;
     write_manifest_atomic(&app_dir, &updated)?;
     Ok(updated)
-}
-
-/// Launches an installed Looseleaf application directly as a detached child process.
-///
-/// # Errors
-///
-/// Returns [`LooseleafError`] if the configured executable is missing, escapes the application
-/// directory, or fails to spawn.
-pub fn launch_installed_app(
-    paths: &LooseleafPaths,
-    manifest: &AppManifest,
-) -> Result<(), LooseleafError> {
-    let app_id = AppId::parse(&manifest.app_id)
-        .map_err(|err| LooseleafError::Message(format!("Invalid application ID: {err}")))?;
-    let app_dir = paths.app_dir(&app_id);
-    let exec_abs = resolve_contained_app_path(&app_dir, &manifest.launch.executable_relpath)?;
-    if !exec_abs.is_file() {
-        return Err(LooseleafError::Message(format!(
-            "Executable “{}” was not found.",
-            exec_abs.display()
-        )));
-    }
-
-    let working_dir = if manifest.launch.working_dir_relpath == "." {
-        fs::canonicalize(&app_dir)?
-    } else {
-        resolve_contained_app_path(&app_dir, &manifest.launch.working_dir_relpath)?
-    };
-
-    let mut command = Command::new(&exec_abs);
-    if working_dir.is_dir() {
-        command.current_dir(working_dir);
-    }
-    command
-        .args(&manifest.launch.arguments)
-        .envs(&manifest.launch.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    command.spawn().map_err(|err| {
-        LooseleafError::Message(format!("Could not launch {}: {err}", manifest.name))
-    })?;
-
-    Ok(())
 }
 
 /// Validates `relpath` and ensures its canonical path remains inside `app_dir`.

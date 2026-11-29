@@ -30,13 +30,15 @@
   padding-bottom: 4px;
 }
 
-.apparmor-code-scroll {
+.apparmor-code-scroll,
+.launch-output-scroll {
   background-color: color-mix(in srgb, var(--window-fg-color) 6%, transparent);
   border: 1px solid var(--border-color);
   border-radius: 8px;
 }
 
-.apparmor-code-text {
+.apparmor-code-text,
+.launch-output-text {
   padding: 10px 12px;
   font-size: 0.9em;
 }
