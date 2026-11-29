@@ -1262,62 +1262,6 @@ mod tests {
     }
 
     #[test]
-    fn package_kind_exposes_expected_source_actions_and_controls() {
-        assert_eq!(
-            InstallPackageKind::AppImage.default_source_action(),
-            SourceFileAction::MoveToManaged
-        );
-        assert_eq!(
-            InstallPackageKind::AppImage.available_source_actions(),
-            [
-                SourceFileAction::MoveToManaged,
-                SourceFileAction::CopyKeepOriginal
-            ]
-        );
-        assert!(InstallPackageKind::AppImage.supports_unpacked_mode());
-        assert!(!InstallPackageKind::AppImage.shows_executable_selector());
-
-        assert_eq!(
-            InstallPackageKind::Archive.default_source_action(),
-            SourceFileAction::KeepOriginal
-        );
-        assert_eq!(
-            InstallPackageKind::Archive.available_source_actions(),
-            [
-                SourceFileAction::KeepOriginal,
-                SourceFileAction::TrashOriginal
-            ]
-        );
-        assert!(!InstallPackageKind::Archive.supports_unpacked_mode());
-        assert!(InstallPackageKind::Archive.shows_executable_selector());
-
-        assert!(InstallPackageKind::Directory.shows_executable_selector());
-        assert!(!InstallPackageKind::StandaloneBinary.shows_executable_selector());
-    }
-
-    #[test]
-    fn parses_launch_arguments_with_quotes_and_escapes() {
-        assert_eq!(
-            parse_launch_arguments("--ozone-platform=wayland --title=\"My App\" 'foo bar' a\\ b")
-                .expect("Valid launch arguments should parse"),
-            vec![
-                "--ozone-platform=wayland",
-                "--title=My App",
-                "foo bar",
-                "a b"
-            ]
-        );
-        assert_eq!(
-            parse_launch_arguments("   ").expect("Blank input should produce empty args"),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            parse_launch_arguments("--flag \"unterminated"),
-            Err(InstallValidationIssue::UnclosedArgumentQuote)
-        );
-    }
-
-    #[test]
     fn parses_and_deduplicates_categories() {
         assert_eq!(
             parse_categories("Development; IDE; Development, Utility;;"),

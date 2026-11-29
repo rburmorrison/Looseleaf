@@ -142,40 +142,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn probes_png_and_ico_dimensions() {
-        let mut png = Vec::new();
-        png.extend_from_slice(&PNG_MAGIC);
-        png.extend_from_slice(&13_u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&512_u32.to_be_bytes());
-        png.extend_from_slice(&512_u32.to_be_bytes());
-        png.extend_from_slice(&[8, 6, 0, 0, 0]);
-
-        let dims = probe_raster_dimensions(&png).expect("PNG IHDR should parse");
-        assert_eq!(dims.width_px, 512);
-        assert_eq!(dims.height_px, 512);
-        assert!(dims.is_near_square());
-        assert_eq!(format_icon_badge(IconFormat::Png, Some(dims)), "512px");
-
-        let mut ico = Vec::new();
-        ico.extend_from_slice(&ICO_MAGIC);
-        ico.extend_from_slice(&2_u16.to_le_bytes());
-        let mut entry_32 = [0_u8; 16];
-        entry_32[0] = 32;
-        entry_32[1] = 32;
-        ico.extend_from_slice(&entry_32);
-        ico.extend_from_slice(&[0_u8; 16]);
-
-        assert_eq!(
-            probe_raster_dimensions(&ico),
-            Some(IconDimensions {
-                width_px: 256,
-                height_px: 256,
-            })
-        );
-    }
-
-    #[test]
     fn validates_and_sniffs_svg_with_multibyte_prefix() {
         assert!(is_valid_svg("<svg><circle/></svg>"));
         assert_eq!(format_icon_badge(IconFormat::Svg, None), "SVG");

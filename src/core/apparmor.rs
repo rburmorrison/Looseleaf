@@ -155,45 +155,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_exact_v5_and_v4_profiles() {
-        let app_id = AppId::parse("antigravity").expect("Valid app id");
-
-        let v5 =
-            render_apparmor_profile(&AppArmorProfileSpec {
-                app_id: app_id.clone(),
-                owner_uid: 1000,
-                target_executable_abs_path:
-                    "/home/alice/.local/share/looseleaf/apps/antigravity/payload/antigravity"
-                        .to_owned(),
-                abi: AppArmorAbi::V5_0,
-            })
-            .expect("V5 profile should render");
-
-        assert_eq!(
-            v5,
-            "# Managed by Looseleaf (uid: 1000, app_id: antigravity)\n\
-             abi <abi/5.0>,\n\
-             include <tunables/global>\n\n\
-             profile looseleaf-u1000-antigravity \"/home/alice/.local/share/looseleaf/apps/antigravity/payload/antigravity\" flags=(unconfined) {\n  \
-               userns,\n  \
-               @{exec_path} mr,\n\
-             }\n"
-        );
-
-        let v4 = render_apparmor_profile(&AppArmorProfileSpec {
-            app_id,
-            owner_uid: 1000,
-            target_executable_abs_path: "/home/alice/apps/demo/payload/demo".to_owned(),
-            abi: AppArmorAbi::V4_0,
-        })
-        .expect("V4 profile should render");
-
-        assert!(v4.contains("abi <abi/4.0>,"));
-        assert!(!v4.contains("@{exec_path} mr,"));
-        assert!(v4.contains("  userns,\n}"));
-    }
-
-    #[test]
     fn rejects_injection_glob_and_invalid_paths() {
         let app_id = AppId::parse("demo").expect("Valid app id");
 

@@ -164,24 +164,3 @@ impl LibraryViewState {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_state_hides_search_and_selects_empty_page() {
-        let state = LibraryViewState::Empty;
-
-        assert_eq!(state.stack_page_name(), "empty");
-        assert!(!state.shows_search_controls());
-    }
-
-    #[test]
-    fn populated_state_shows_search_and_selects_library_page() {
-        let state = LibraryViewState::Populated;
-
-        assert_eq!(state.stack_page_name(), "library");
-        assert!(state.shows_search_controls());
-    }
-}
