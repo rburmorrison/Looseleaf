@@ -3,13 +3,102 @@ mod install_dialog;
 pub mod install_model;
 mod window;
 
+use std::path::Path;
+
 use adw::prelude::*;
-use gtk4::glib;
+use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 
 pub use application::run_application;
 pub use install_dialog::LooseleafInstallDialog;
 pub use window::LooseleafWindow;
+
+pub(crate) enum WorkerEvent<P, R> {
+    Progress(P),
+    Finished(R),
+}
+
+pub(crate) fn show_toast(overlay: &adw::ToastOverlay, title: &str) {
+    overlay.add_toast(adw::Toast::builder().title(title).use_markup(false).build());
+}
+
+pub(crate) fn on_clicked<T: IsA<glib::Object>>(
+    button: &gtk4::Button,
+    target: &T,
+    handler: impl Fn(&T) + 'static,
+) {
+    let weak = target.downgrade();
+    button.connect_clicked(move |_| {
+        if let Some(obj) = weak.upgrade() {
+            handler(&obj);
+        }
+    });
+}
+
+pub(crate) fn clear_box(container: &gtk4::Box) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+}
+
+pub(crate) fn set_image_from_path_or_fallback(image: &gtk4::Image, path: Option<&Path>) {
+    if let Some(path) = path
+        && let Ok(texture) = gdk::Texture::from_file(&gio::File::for_path(path))
+    {
+        image.set_paintable(Some(&texture));
+        return;
+    }
+    image.set_icon_name(Some("application-x-executable-symbolic"));
+}
+
+pub(crate) fn build_file_filter(name: &str, groups: &[&[&str]]) -> gtk4::FileFilter {
+    let filter = gtk4::FileFilter::new();
+    filter.set_name(Some(name));
+    for patterns in groups {
+        for pattern in *patterns {
+            filter.add_pattern(pattern);
+        }
+    }
+    filter
+}
+
+pub(crate) fn spawn_worker<P: Send + 'static, R: Send + 'static>(
+    work: impl FnOnce(&dyn Fn(P)) -> R + Send + 'static,
+    mut on_event: impl FnMut(WorkerEvent<P, R>) + 'static,
+) {
+    let (tx, rx) = async_channel::unbounded();
+    std::thread::spawn(move || {
+        let result = work(&|progress| {
+            let _ = tx.send_blocking(WorkerEvent::Progress(progress));
+        });
+        let _ = tx.send_blocking(WorkerEvent::Finished(result));
+    });
+
+    glib::spawn_future_local(async move {
+        while let Ok(event) = rx.recv().await {
+            let is_finished = matches!(event, WorkerEvent::Finished(_));
+            on_event(event);
+            if is_finished {
+                break;
+            }
+        }
+    });
+}
+
+pub(crate) fn spawn_oneshot<R: Send + 'static>(
+    work: impl FnOnce() -> R + Send + 'static,
+    on_done: impl FnOnce(R) + 'static,
+) {
+    let (tx, rx) = async_channel::unbounded();
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(work());
+    });
+    glib::spawn_future_local(async move {
+        if let Ok(result) = rx.recv().await {
+            on_done(result);
+        }
+    });
+}
 
 pub(crate) fn update_apparmor_preview_label(
     label: &gtk4::Label,
@@ -17,22 +106,62 @@ pub(crate) fn update_apparmor_preview_label(
     expand_button: &gtk4::Button,
     preview: Result<&str, &str>,
 ) {
-    match preview {
-        Ok(contents) => {
-            label.set_wrap(false);
-            label.add_css_class("monospace");
-            label.set_text(contents.trim_end());
-            copy_button.set_sensitive(true);
-            expand_button.set_sensitive(true);
-        }
-        Err(reason) => {
-            label.set_wrap(true);
-            label.remove_css_class("monospace");
-            label.set_text(reason);
-            copy_button.set_sensitive(false);
-            expand_button.set_sensitive(false);
-        }
+    let (text, valid) = match preview {
+        Ok(contents) => (contents.trim_end(), true),
+        Err(reason) => (reason, false),
+    };
+
+    label.set_wrap(!valid);
+    if valid {
+        label.add_css_class("monospace");
+    } else {
+        label.remove_css_class("monospace");
     }
+    label.set_text(text);
+    copy_button.set_sensitive(valid);
+    expand_button.set_sensitive(valid);
+}
+
+pub(crate) fn connect_apparmor_preview_buttons(
+    parent: &impl IsA<gtk4::Widget>,
+    expander: &adw::ExpanderRow,
+    label: &gtk4::Label,
+    expand_btn: &gtk4::Button,
+    copy_btn: &gtk4::Button,
+    toast_overlay: Option<&adw::ToastOverlay>,
+) {
+    let parent_widget = parent.upcast_ref::<gtk4::Widget>();
+    expand_btn.connect_clicked(glib::clone!(
+        #[weak]
+        parent_widget,
+        #[weak]
+        expander,
+        #[weak]
+        label,
+        move |_| {
+            let text = label.text();
+            if !text.is_empty() {
+                present_apparmor_preview_dialog(&parent_widget, &expander.subtitle(), &text);
+            }
+        }
+    ));
+
+    let toast_overlay = toast_overlay.cloned();
+    copy_btn.connect_clicked(glib::clone!(
+        #[weak]
+        parent_widget,
+        #[weak]
+        label,
+        move |_| {
+            let text = label.text();
+            if !text.is_empty() {
+                parent_widget.clipboard().set_text(&text);
+                if let Some(overlay) = &toast_overlay {
+                    show_toast(overlay, "Copied AppArmor profile to clipboard");
+                }
+            }
+        }
+    ));
 }
 
 pub(crate) fn present_apparmor_preview_dialog(
@@ -44,11 +173,6 @@ pub(crate) fn present_apparmor_preview_dialog(
         .title("AppArmor Profile")
         .content_width(780)
         .content_height(320)
-        .build();
-
-    let title_widget = adw::WindowTitle::builder()
-        .title("AppArmor Profile")
-        .subtitle(profile_path)
         .build();
 
     let copy_button = gtk4::Button::builder()
@@ -63,7 +187,7 @@ pub(crate) fn present_apparmor_preview_dialog(
         .build();
 
     let header_bar = adw::HeaderBar::builder()
-        .title_widget(&title_widget)
+        .title_widget(&adw::WindowTitle::new("AppArmor Profile", profile_path))
         .build();
     header_bar.pack_start(&copy_button);
 
@@ -120,21 +244,13 @@ pub(crate) fn present_apparmor_preview_dialog(
         move |_| {
             if !copied_text.is_empty() {
                 dialog.clipboard().set_text(&copied_text);
-                toast_overlay.add_toast(
-                    adw::Toast::builder()
-                        .title("Copied AppArmor profile to clipboard")
-                        .use_markup(false)
-                        .build(),
-                );
+                show_toast(&toast_overlay, "Copied AppArmor profile to clipboard");
             }
         }
     ));
 
     dialog.present(Some(parent));
 }
-
-const EMPTY_STACK_PAGE_NAME: &str = "empty";
-const LIBRARY_STACK_PAGE_NAME: &str = "library";
 
 /// High-level presentation state of the main library view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,17 +266,14 @@ impl LibraryViewState {
     #[must_use]
     pub const fn stack_page_name(self) -> &'static str {
         match self {
-            Self::Empty => EMPTY_STACK_PAGE_NAME,
-            Self::Populated => LIBRARY_STACK_PAGE_NAME,
+            Self::Empty => "empty",
+            Self::Populated => "library",
         }
     }
 
     /// Reports whether search controls should be visible in the header bar.
     #[must_use]
     pub const fn shows_search_controls(self) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::Populated => true,
-        }
+        matches!(self, Self::Populated)
     }
 }

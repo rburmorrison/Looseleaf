@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use gtk4::{gdk, gio, glib};
+use gtk4::{gio, glib};
 use libadwaita as adw;
 
 use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
@@ -13,7 +13,10 @@ use crate::ui::install_model::{
     InstallTargetMode, InstallValidationIssue, SourceFileAction, format_byte_size,
     is_valid_cli_command,
 };
-use crate::ui::{present_apparmor_preview_dialog, update_apparmor_preview_label};
+use crate::ui::{
+    build_file_filter, clear_box, connect_apparmor_preview_buttons, on_clicked,
+    set_image_from_path_or_fallback, update_apparmor_preview_label,
+};
 
 #[derive(Clone)]
 pub(super) struct EnvRowWidgets {
@@ -293,6 +296,13 @@ impl LooseleafInstallDialog {
         self.imp().did_submit.set(true);
     }
 
+    fn with_syncing_ui(&self, f: impl FnOnce(&imp::LooseleafInstallDialog)) {
+        let imp = self.imp();
+        imp.is_syncing_ui.set(true);
+        f(imp);
+        imp.is_syncing_ui.set(false);
+    }
+
     fn mutate_form_state(&self, update: impl FnOnce(&mut InstallFormState)) -> bool {
         let imp = self.imp();
         if imp.is_syncing_ui.get() {
@@ -328,23 +338,9 @@ impl LooseleafInstallDialog {
     fn connect_header_and_picker_signals(&self) {
         let imp = self.imp();
 
-        imp.cancel_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = dialog)]
-            self,
-            move |_| dialog.trigger_cancel()
-        ));
-
-        imp.error_close_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = dialog)]
-            self,
-            move |_| dialog.trigger_cancel()
-        ));
-
-        imp.submit_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = dialog)]
-            self,
-            move |_| dialog.trigger_submit()
-        ));
+        on_clicked(&imp.cancel_button, self, Self::trigger_cancel);
+        on_clicked(&imp.error_close_button, self, Self::trigger_cancel);
+        on_clicked(&imp.submit_button, self, Self::trigger_submit);
 
         imp.smart_match_banner.connect_button_clicked(glib::clone!(
             #[weak(rename_to = dialog)]
@@ -357,17 +353,16 @@ impl LooseleafInstallDialog {
             }
         ));
 
-        imp.choose_icon_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = dialog)]
+        on_clicked(
+            &imp.choose_icon_button,
             self,
-            move |_| dialog.open_custom_icon_chooser()
-        ));
-
-        imp.choose_executable_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = dialog)]
+            Self::open_custom_icon_chooser,
+        );
+        on_clicked(
+            &imp.choose_executable_button,
             self,
-            move |_| dialog.open_custom_executable_chooser()
-        ));
+            Self::open_custom_executable_chooser,
+        );
     }
 
     fn connect_core_form_signals(&self) {
@@ -388,10 +383,7 @@ impl LooseleafInstallDialog {
                 }
 
                 if let Some(cli_name) = updated_cli {
-                    let imp = dialog.imp();
-                    imp.is_syncing_ui.set(true);
-                    imp.cli_command_row.set_text(&cli_name);
-                    imp.is_syncing_ui.set(false);
+                    dialog.with_syncing_ui(|imp| imp.cli_command_row.set_text(&cli_name));
                 }
 
                 dialog.refresh_cli_conflict();
@@ -472,29 +464,14 @@ impl LooseleafInstallDialog {
             }
         ));
 
-        imp.apparmor_expand_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = dialog)]
+        connect_apparmor_preview_buttons(
             self,
-            move |_| {
-                let imp = dialog.imp();
-                let text = imp.apparmor_preview_label.text();
-                if !text.is_empty() {
-                    let path = imp.apparmor_preview_expander.subtitle().to_string();
-                    present_apparmor_preview_dialog(&dialog, &path, &text);
-                }
-            }
-        ));
-
-        imp.apparmor_copy_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = dialog)]
-            self,
-            move |_| {
-                let text = dialog.imp().apparmor_preview_label.text();
-                if !text.is_empty() {
-                    dialog.clipboard().set_text(&text);
-                }
-            }
-        ));
+            &imp.apparmor_preview_expander,
+            &imp.apparmor_preview_label,
+            &imp.apparmor_expand_button,
+            &imp.apparmor_copy_button,
+            None,
+        );
     }
 
     fn connect_advanced_signals(&self) {
@@ -803,84 +780,78 @@ impl LooseleafInstallDialog {
 
     fn rebuild_icon_tiles(&self) {
         let imp = self.imp();
-        while let Some(child) = imp.icon_tiles_box.first_child() {
-            imp.icon_tiles_box.remove(&child);
-        }
+        clear_box(&imp.icon_tiles_box);
 
         let snapshot = imp.form_state.borrow().clone();
         let Some(state) = snapshot else {
             return;
         };
 
-        imp.is_syncing_ui.set(true);
-
         let is_new_install = matches!(state.target_mode, InstallTargetMode::NewInstall);
-        let mut first_toggle: Option<gtk4::ToggleButton> = None;
+        self.with_syncing_ui(|imp| {
+            let mut first_toggle: Option<gtk4::ToggleButton> = None;
 
-        for candidate in state.icon_candidates {
-            if is_new_install && candidate.id == EXISTING_ICON_ID {
-                continue;
-            }
-
-            let tile_box = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(6)
-                .halign(gtk4::Align::Center)
-                .valign(gtk4::Align::Center)
-                .build();
-
-            let icon_image = gtk4::Image::builder().pixel_size(32).build();
-            apply_icon_source_to_image(&icon_image, &candidate.source);
-
-            let caption_label = gtk4::Label::builder()
-                .label(&candidate.caption)
-                .ellipsize(gtk4::pango::EllipsizeMode::End)
-                .max_width_chars(9)
-                .css_classes(["caption"])
-                .build();
-
-            tile_box.append(&icon_image);
-            tile_box.append(&caption_label);
-
-            let toggle = gtk4::ToggleButton::builder()
-                .css_classes(["icon-tile"])
-                .tooltip_text(&candidate.caption)
-                .active(candidate.id == state.fields.selected_icon_id)
-                .child(&tile_box)
-                .build();
-
-            if let Some(group) = &first_toggle {
-                toggle.set_group(Some(group));
-            } else {
-                first_toggle = Some(toggle.clone());
-            }
-
-            let candidate_id = candidate.id;
-            toggle.connect_toggled(glib::clone!(
-                #[weak(rename_to = dialog)]
-                self,
-                move |btn| {
-                    if btn.is_active()
-                        && dialog.mutate_form_state(|form| {
-                            form.fields.selected_icon_id.clone_from(&candidate_id);
-                        })
-                    {
-                        dialog.refresh_preview_icon();
-                    }
+            for candidate in state.icon_candidates {
+                if is_new_install && candidate.id == EXISTING_ICON_ID {
+                    continue;
                 }
-            ));
 
-            imp.icon_tiles_box.append(&toggle);
-        }
+                let tile_box = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Vertical)
+                    .spacing(6)
+                    .halign(gtk4::Align::Center)
+                    .valign(gtk4::Align::Center)
+                    .build();
 
-        imp.is_syncing_ui.set(false);
+                let icon_image = gtk4::Image::builder().pixel_size(32).build();
+                apply_icon_source_to_image(&icon_image, &candidate.source);
+
+                let caption_label = gtk4::Label::builder()
+                    .label(&candidate.caption)
+                    .ellipsize(gtk4::pango::EllipsizeMode::End)
+                    .max_width_chars(9)
+                    .css_classes(["caption"])
+                    .build();
+
+                tile_box.append(&icon_image);
+                tile_box.append(&caption_label);
+
+                let toggle = gtk4::ToggleButton::builder()
+                    .css_classes(["icon-tile"])
+                    .tooltip_text(&candidate.caption)
+                    .active(candidate.id == state.fields.selected_icon_id)
+                    .child(&tile_box)
+                    .build();
+
+                if let Some(group) = &first_toggle {
+                    toggle.set_group(Some(group));
+                } else {
+                    first_toggle = Some(toggle.clone());
+                }
+
+                let candidate_id = candidate.id;
+                toggle.connect_toggled(glib::clone!(
+                    #[weak(rename_to = dialog)]
+                    self,
+                    move |btn| {
+                        if btn.is_active()
+                            && dialog.mutate_form_state(|form| {
+                                form.fields.selected_icon_id.clone_from(&candidate_id);
+                            })
+                        {
+                            dialog.refresh_preview_icon();
+                        }
+                    }
+                ));
+
+                imp.icon_tiles_box.append(&toggle);
+            }
+        });
     }
 
     fn rebuild_env_rows(&self) {
         let imp = self.imp();
-        while let Some(child) = imp.env_rows_box.first_child() {
-            imp.env_rows_box.remove(&child);
-        }
+        clear_box(&imp.env_rows_box);
         imp.env_row_widgets.borrow_mut().clear();
 
         let entries = imp
@@ -1160,11 +1131,10 @@ impl LooseleafInstallDialog {
     }
 
     fn open_custom_icon_chooser(&self) {
-        let filter = gtk4::FileFilter::new();
-        filter.set_name(Some("Icon Images (SVG, PNG, ICO)"));
-        for pattern in ["*.svg", "*.png", "*.ico"] {
-            filter.add_pattern(pattern);
-        }
+        let filter = build_file_filter(
+            "Icon Images (SVG, PNG, ICO)",
+            &[&["*.svg", "*.png", "*.ico"]],
+        );
 
         let filters = gio::ListStore::new::<gtk4::FileFilter>();
         filters.append(&filter);
@@ -1291,17 +1261,9 @@ impl LooseleafInstallDialog {
 }
 
 fn apply_icon_source_to_image(image: &gtk4::Image, source: &IconSource) {
-    match source {
-        IconSource::GenericFallback => {
-            image.set_icon_name(Some("application-x-executable-symbolic"));
-        }
-        IconSource::File(path) => {
-            let file = gio::File::for_path(path);
-            if let Ok(texture) = gdk::Texture::from_file(&file) {
-                image.set_paintable(Some(&texture));
-            } else {
-                image.set_icon_name(Some("application-x-executable-symbolic"));
-            }
-        }
-    }
+    let path = match source {
+        IconSource::GenericFallback => None,
+        IconSource::File(path) => Some(path.as_path()),
+    };
+    set_image_from_path_or_fallback(image, path);
 }

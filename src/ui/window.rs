@@ -12,8 +12,8 @@ use crate::app_service::apparmor::{
     inspect_installed_app_apparmor, launch_installed_app,
     remove_apparmor_profile_for_installed_app,
 };
-use crate::app_service::inspect::{StagedInspection, inspect_package};
-use crate::app_service::install::{InstallOutcome, InstallProgress, execute_install};
+use crate::app_service::inspect::inspect_package;
+use crate::app_service::install::execute_install;
 use crate::core::apparmor::{AppArmorManagedState, AppArmorTargetResolution};
 use crate::core::heuristics::path_display_name;
 use crate::core::types::{AppManifest, ManifestPackageKind};
@@ -25,8 +25,9 @@ use crate::platform::paths::LooseleafPaths;
 use crate::platform::store::load_all_manifests;
 use crate::ui::install_model::{InstallDialogStage, InstallRequest, format_byte_size};
 use crate::ui::{
-    LibraryViewState, LooseleafInstallDialog, present_apparmor_preview_dialog,
-    update_apparmor_preview_label,
+    LibraryViewState, LooseleafInstallDialog, WorkerEvent, build_file_filter,
+    connect_apparmor_preview_buttons, on_clicked, set_image_from_path_or_fallback, show_toast,
+    spawn_oneshot, spawn_worker, update_apparmor_preview_label,
 };
 
 const APPIMAGE_PATTERNS: &[&str] = &["*.AppImage", "*.appimage"];
@@ -41,16 +42,6 @@ const ARCHIVE_PATTERNS: &[&str] = &[
     "*.tbz2",
     "*.zip",
 ];
-
-enum InspectWorkerEvent {
-    Progress(String),
-    Finished(Box<Result<StagedInspection, LooseleafError>>),
-}
-
-enum InstallWorkerEvent {
-    Progress(InstallProgress),
-    Finished(Result<InstallOutcome, LooseleafError>),
-}
 
 struct ActiveInstallSession {
     staging_dir: PathBuf,
@@ -208,9 +199,7 @@ impl LooseleafWindow {
 
     /// Displays an informational toast notification over the main window.
     pub fn show_toast(&self, title: &str) {
-        self.imp()
-            .toast_overlay
-            .add_toast(adw::Toast::builder().title(title).use_markup(false).build());
+        show_toast(&self.imp().toast_overlay, title);
     }
 
     /// Reloads installed application manifests from disk and refreshes the library and inspector.
@@ -218,7 +207,7 @@ impl LooseleafWindow {
         let Ok(paths) = LooseleafPaths::from_xdg() else {
             self.imp().manifests.borrow_mut().clear();
             self.apply_view_state(LibraryViewState::Empty);
-            self.imp().split_view.set_show_sidebar(false);
+            self.close_inspector();
             return;
         };
 
@@ -228,8 +217,7 @@ impl LooseleafWindow {
 
         if is_empty {
             self.apply_view_state(LibraryViewState::Empty);
-            self.imp().split_view.set_show_sidebar(false);
-            *self.imp().selected_app_id.borrow_mut() = None;
+            self.close_inspector();
             return;
         }
 
@@ -240,6 +228,27 @@ impl LooseleafWindow {
         if let Some(app_id) = selected_id {
             self.refresh_inspector_for_app(&paths, &app_id);
         }
+    }
+
+    fn close_inspector(&self) {
+        self.imp().split_view.set_show_sidebar(false);
+        *self.imp().selected_app_id.borrow_mut() = None;
+    }
+
+    fn find_manifest(&self, app_id: &str) -> Option<AppManifest> {
+        self.imp()
+            .manifests
+            .borrow()
+            .iter()
+            .find(|manifest| manifest.app_id == app_id)
+            .cloned()
+    }
+
+    fn selected_app_context(&self) -> Option<(LooseleafPaths, AppManifest)> {
+        let selected_id = self.imp().selected_app_id.borrow().clone()?;
+        let manifest = self.find_manifest(&selected_id)?;
+        let paths = LooseleafPaths::from_xdg().ok()?;
+        Some((paths, manifest))
     }
 
     fn connect_library_signals(&self) {
@@ -255,70 +264,30 @@ impl LooseleafWindow {
             }
         ));
 
-        imp.inspector_close_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = window)]
+        on_clicked(&imp.inspector_close_button, self, Self::close_inspector);
+        on_clicked(
+            &imp.inspector_launch_button,
             self,
-            move |_| {
-                window.imp().split_view.set_show_sidebar(false);
-                *window.imp().selected_app_id.borrow_mut() = None;
-            }
-        ));
-
-        imp.inspector_launch_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = window)]
+            Self::launch_selected_app,
+        );
+        on_clicked(
+            &imp.inspector_apparmor_apply_button,
             self,
-            move |_| {
-                window.launch_selected_app();
-            }
-        ));
-
-        imp.inspector_apparmor_expand_button
-            .connect_clicked(glib::clone!(
-                #[weak(rename_to = window)]
-                self,
-                move |_| {
-                    let imp = window.imp();
-                    let text = imp.inspector_apparmor_preview_label.text();
-                    if !text.is_empty() {
-                        let path = imp
-                            .inspector_apparmor_preview_expander
-                            .subtitle()
-                            .to_string();
-                        present_apparmor_preview_dialog(&window, &path, &text);
-                    }
-                }
-            ));
-
-        imp.inspector_apparmor_copy_button
-            .connect_clicked(glib::clone!(
-                #[weak(rename_to = window)]
-                self,
-                move |_| {
-                    let text = window.imp().inspector_apparmor_preview_label.text();
-                    if !text.is_empty() {
-                        window.clipboard().set_text(&text);
-                        window.show_toast("Copied AppArmor profile to clipboard");
-                    }
-                }
-            ));
-
-        imp.inspector_apparmor_apply_button
-            .connect_clicked(glib::clone!(
-                #[weak(rename_to = window)]
-                self,
-                move |_| {
-                    window.trigger_selected_apparmor_apply();
-                }
-            ));
-
-        imp.inspector_apparmor_remove_button
-            .connect_clicked(glib::clone!(
-                #[weak(rename_to = window)]
-                self,
-                move |_| {
-                    window.confirm_selected_apparmor_remove();
-                }
-            ));
+            Self::trigger_selected_apparmor_apply,
+        );
+        on_clicked(
+            &imp.inspector_apparmor_remove_button,
+            self,
+            Self::confirm_selected_apparmor_remove,
+        );
+        connect_apparmor_preview_buttons(
+            self,
+            &imp.inspector_apparmor_preview_expander,
+            &imp.inspector_apparmor_preview_label,
+            &imp.inspector_apparmor_expand_button,
+            &imp.inspector_apparmor_copy_button,
+            Some(&imp.toast_overlay),
+        );
     }
 
     fn rebuild_library_rows(&self, paths: &LooseleafPaths) {
@@ -326,11 +295,11 @@ impl LooseleafWindow {
         imp.library_list_box.remove_all();
 
         let query = imp.search_entry.text().trim().to_ascii_lowercase();
-        let manifests = imp.manifests.borrow().clone();
+        let manifests = imp.manifests.borrow();
         let total_count = manifests.len();
 
-        let filtered: Vec<AppManifest> = manifests
-            .into_iter()
+        let filtered: Vec<&AppManifest> = manifests
+            .iter()
             .filter(|manifest| {
                 query.is_empty()
                     || manifest.name.to_ascii_lowercase().contains(&query)
@@ -349,17 +318,13 @@ impl LooseleafWindow {
         imp.search_empty_page.set_visible(filtered.is_empty());
 
         for manifest in filtered {
-            let row = self.create_library_row(paths, &manifest);
+            let row = self.create_library_row(paths, manifest);
             imp.library_list_box.append(&row);
         }
     }
 
     fn create_library_row(&self, paths: &LooseleafPaths, manifest: &AppManifest) -> adw::ActionRow {
-        let mut subtitle = format!(
-            "{} · {}",
-            package_kind_label(manifest.package_kind),
-            format_byte_size(manifest.size_bytes)
-        );
+        let mut subtitle = format_app_meta(manifest);
         if manifest.apparmor.is_some() {
             subtitle.push_str(" · AppArmor");
         }
@@ -382,15 +347,11 @@ impl LooseleafWindow {
             .build();
         let launch_manifest = manifest.clone();
         let launch_paths = paths.clone();
-        launch_button.connect_clicked(glib::clone!(
-            #[weak(rename_to = window)]
-            self,
-            move |_| {
-                if let Err(err) = launch_installed_app(&launch_paths, &launch_manifest) {
-                    window.show_toast(&err.to_string());
-                }
+        on_clicked(&launch_button, self, move |window| {
+            if let Err(err) = launch_installed_app(&launch_paths, &launch_manifest) {
+                window.show_toast(&err.to_string());
             }
-        ));
+        });
         row.add_suffix(&launch_button);
 
         let chevron = gtk4::Image::builder()
@@ -420,8 +381,7 @@ impl LooseleafWindow {
         let currently_open = self.imp().split_view.shows_sidebar()
             && self.imp().selected_app_id.borrow().as_deref() == Some(app_id);
         if currently_open {
-            self.imp().split_view.set_show_sidebar(false);
-            *self.imp().selected_app_id.borrow_mut() = None;
+            self.close_inspector();
             return;
         }
 
@@ -429,38 +389,16 @@ impl LooseleafWindow {
         self.refresh_inspector_for_app(&paths, app_id);
     }
 
-    fn selected_manifest(&self) -> Option<AppManifest> {
-        let selected_id = self.imp().selected_app_id.borrow().clone()?;
-        self.imp()
-            .manifests
-            .borrow()
-            .iter()
-            .find(|manifest| manifest.app_id == selected_id)
-            .cloned()
-    }
-
     fn refresh_inspector_for_app(&self, paths: &LooseleafPaths, app_id: &str) {
-        let imp = self.imp();
-        let maybe_manifest = imp
-            .manifests
-            .borrow()
-            .iter()
-            .find(|manifest| manifest.app_id == app_id)
-            .cloned();
-
-        let Some(manifest) = maybe_manifest else {
-            imp.split_view.set_show_sidebar(false);
-            *imp.selected_app_id.borrow_mut() = None;
+        let Some(manifest) = self.find_manifest(app_id) else {
+            self.close_inspector();
             return;
         };
 
+        let imp = self.imp();
         imp.inspector_title.set_title(&manifest.name);
         imp.inspector_name.set_text(&manifest.name);
-        imp.inspector_meta.set_text(&format!(
-            "{} · {}",
-            package_kind_label(manifest.package_kind),
-            format_byte_size(manifest.size_bytes)
-        ));
+        imp.inspector_meta.set_text(&format_app_meta(&manifest));
         apply_manifest_icon(&imp.inspector_icon, paths, &manifest);
 
         imp.inspector_exec_row
@@ -549,10 +487,7 @@ impl LooseleafWindow {
     }
 
     fn launch_selected_app(&self) {
-        let Some(manifest) = self.selected_manifest() else {
-            return;
-        };
-        let Ok(paths) = LooseleafPaths::from_xdg() else {
+        let Some((paths, manifest)) = self.selected_app_context() else {
             return;
         };
         if let Err(err) = launch_installed_app(&paths, &manifest) {
@@ -579,55 +514,23 @@ impl LooseleafWindow {
         if self.imp().apparmor_busy.get() {
             return;
         }
-        let Some(manifest) = self.selected_manifest() else {
-            return;
-        };
-        let Ok(paths) = LooseleafPaths::from_xdg() else {
+        let Some((paths, manifest)) = self.selected_app_context() else {
             return;
         };
 
-        self.set_apparmor_busy(true);
-        let (tx, rx) = async_channel::unbounded::<Result<AppManifest, LooseleafError>>();
-
-        std::thread::spawn(move || {
-            let result = apply_apparmor_profile_for_installed_app(&paths, &manifest);
-            let _ = tx.send_blocking(result);
-        });
-
-        glib::spawn_future_local(glib::clone!(
-            #[weak(rename_to = window)]
-            self,
-            async move {
-                if let Ok(result) = rx.recv().await {
-                    window.set_apparmor_busy(false);
-                    match result {
-                        Ok(updated) => {
-                            window.show_toast(&format!(
-                                "AppArmor profile active for {}",
-                                updated.name
-                            ));
-                            window.reload_library();
-                        }
-                        Err(LooseleafError::Cancelled) => {
-                            window.show_toast("Administrator authentication cancelled");
-                        }
-                        Err(err) => {
-                            window.show_toast(&err.to_string());
-                        }
-                    }
-                }
-            }
-        ));
+        self.run_apparmor_task(
+            paths,
+            manifest,
+            "AppArmor profile active for",
+            apply_apparmor_profile_for_installed_app,
+        );
     }
 
     fn confirm_selected_apparmor_remove(&self) {
         if self.imp().apparmor_busy.get() {
             return;
         }
-        let Some(manifest) = self.selected_manifest() else {
-            return;
-        };
-        let Ok(paths) = LooseleafPaths::from_xdg() else {
+        let Some((paths, manifest)) = self.selected_app_context() else {
             return;
         };
 
@@ -650,8 +553,13 @@ impl LooseleafWindow {
                 #[weak(rename_to = window)]
                 self,
                 move |_, response| {
-                    if response == "remove" {
-                        window.trigger_selected_apparmor_remove(manifest.clone(), paths.clone());
+                    if response == "remove" && !window.imp().apparmor_busy.get() {
+                        window.run_apparmor_task(
+                            paths.clone(),
+                            manifest.clone(),
+                            "Removed AppArmor profile for",
+                            remove_apparmor_profile_for_installed_app,
+                        );
                     }
                 }
             ),
@@ -659,43 +567,36 @@ impl LooseleafWindow {
         dialog.present(Some(self));
     }
 
-    fn trigger_selected_apparmor_remove(&self, manifest: AppManifest, paths: LooseleafPaths) {
-        if self.imp().apparmor_busy.get() {
-            return;
-        }
-
+    fn run_apparmor_task(
+        &self,
+        paths: LooseleafPaths,
+        manifest: AppManifest,
+        success_prefix: &'static str,
+        op: fn(&LooseleafPaths, &AppManifest) -> Result<AppManifest, LooseleafError>,
+    ) {
         self.set_apparmor_busy(true);
-        let (tx, rx) = async_channel::unbounded::<Result<AppManifest, LooseleafError>>();
-
-        std::thread::spawn(move || {
-            let result = remove_apparmor_profile_for_installed_app(&paths, &manifest);
-            let _ = tx.send_blocking(result);
-        });
-
-        glib::spawn_future_local(glib::clone!(
-            #[weak(rename_to = window)]
-            self,
-            async move {
-                if let Ok(result) = rx.recv().await {
-                    window.set_apparmor_busy(false);
-                    match result {
-                        Ok(updated) => {
-                            window.show_toast(&format!(
-                                "Removed AppArmor profile for {}",
-                                updated.name
-                            ));
-                            window.reload_library();
-                        }
-                        Err(LooseleafError::Cancelled) => {
-                            window.show_toast("Administrator authentication cancelled");
-                        }
-                        Err(err) => {
-                            window.show_toast(&err.to_string());
-                        }
+        let window_weak = self.downgrade();
+        spawn_oneshot(
+            move || op(&paths, &manifest),
+            move |result| {
+                let Some(window) = window_weak.upgrade() else {
+                    return;
+                };
+                window.set_apparmor_busy(false);
+                match result {
+                    Ok(updated) => {
+                        window.show_toast(&format!("{success_prefix} {}", updated.name));
+                        window.reload_library();
+                    }
+                    Err(LooseleafError::Cancelled) => {
+                        window.show_toast("Administrator authentication cancelled");
+                    }
+                    Err(err) => {
+                        window.show_toast(&err.to_string());
                     }
                 }
-            }
-        ));
+            },
+        );
     }
 
     /// Opens the installation sheet initialized from `path` using background inspection and install.
@@ -836,13 +737,13 @@ impl LooseleafWindow {
     }
 
     fn open_file_chooser(&self) {
-        let supported_filter = build_pattern_filter(
+        let supported_filter = build_file_filter(
             "Supported Applications & Archives",
             &[APPIMAGE_PATTERNS, ARCHIVE_PATTERNS],
         );
-        let appimage_filter = build_pattern_filter("AppImages", &[APPIMAGE_PATTERNS]);
-        let archive_filter = build_pattern_filter("Archives", &[ARCHIVE_PATTERNS]);
-        let all_files_filter = build_pattern_filter("All Files", &[&["*"]]);
+        let appimage_filter = build_file_filter("AppImages", &[APPIMAGE_PATTERNS]);
+        let archive_filter = build_file_filter("Archives", &[ARCHIVE_PATTERNS]);
+        let all_files_filter = build_file_filter("All Files", &[&["*"]]);
 
         let filters = gio::ListStore::new::<gtk4::FileFilter>();
         filters.append(&supported_filter);
@@ -909,61 +810,63 @@ fn spawn_inspect_worker(
     cancel_token: &Rc<RefCell<CancelToken>>,
     active_session: &Rc<RefCell<Option<ActiveInstallSession>>>,
 ) {
-    let (inspect_tx, inspect_rx) = async_channel::unbounded::<InspectWorkerEvent>();
     let worker_paths = paths.clone();
     let worker_cancel = cancel_token.borrow().clone();
+    let dialog_weak = dialog.downgrade();
+    let cancel_token = Rc::clone(cancel_token);
+    let active_session = Rc::clone(active_session);
 
-    std::thread::spawn(move || {
-        let result = inspect_package(&worker_paths, &path, &worker_cancel, &|message| {
-            let _ = inspect_tx.send_blocking(InspectWorkerEvent::Progress(message.to_owned()));
-        });
-        let _ = inspect_tx.send_blocking(InspectWorkerEvent::Finished(Box::new(result)));
-    });
-
-    glib::spawn_future_local(glib::clone!(
-        #[weak]
-        dialog,
-        #[strong]
-        cancel_token,
-        #[strong]
-        active_session,
-        async move {
-            while let Ok(event) = inspect_rx.recv().await {
-                match event {
-                    InspectWorkerEvent::Progress(message) => {
-                        if !cancel_token.borrow().is_cancelled() {
-                            dialog.set_stage(InstallDialogStage::Inspecting { message });
-                        }
-                    }
-                    InspectWorkerEvent::Finished(boxed) => {
-                        match *boxed {
-                            Ok(staged) => {
-                                if cancel_token.borrow().is_cancelled() {
-                                    let _ = remove_any_path(&staged.staging_dir);
-                                } else {
-                                    *active_session.borrow_mut() = Some(ActiveInstallSession {
-                                        staging_dir: staged.staging_dir,
-                                        existing_manifest: staged.existing_manifest,
-                                    });
-                                    dialog.apply_inspection_draft(&staged.draft);
-                                }
-                            }
-                            Err(LooseleafError::Cancelled) => {}
-                            Err(error) => {
-                                if !cancel_token.borrow().is_cancelled() {
-                                    dialog.set_stage(InstallDialogStage::Error {
-                                        title: "Cannot Open Selected Item".to_owned(),
-                                        detail: error.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        break;
+    spawn_worker(
+        move |report| {
+            Box::new(inspect_package(
+                &worker_paths,
+                &path,
+                &worker_cancel,
+                &|message| {
+                    report(message.to_owned());
+                },
+            ))
+        },
+        move |event| {
+            let Some(dialog) = dialog_weak.upgrade() else {
+                if let WorkerEvent::Finished(boxed) = event
+                    && let Ok(staged) = *boxed
+                {
+                    let _ = remove_any_path(&staged.staging_dir);
+                }
+                return;
+            };
+            match event {
+                WorkerEvent::Progress(message) => {
+                    if !cancel_token.borrow().is_cancelled() {
+                        dialog.set_stage(InstallDialogStage::Inspecting { message });
                     }
                 }
+                WorkerEvent::Finished(boxed) => match *boxed {
+                    Ok(staged) => {
+                        if cancel_token.borrow().is_cancelled() {
+                            let _ = remove_any_path(&staged.staging_dir);
+                        } else {
+                            *active_session.borrow_mut() = Some(ActiveInstallSession {
+                                staging_dir: staged.staging_dir,
+                                existing_manifest: staged.existing_manifest,
+                            });
+                            dialog.apply_inspection_draft(&staged.draft);
+                        }
+                    }
+                    Err(LooseleafError::Cancelled) => {}
+                    Err(error) => {
+                        if !cancel_token.borrow().is_cancelled() {
+                            dialog.set_stage(InstallDialogStage::Error {
+                                title: "Cannot Open Selected Item".to_owned(),
+                                detail: error.to_string(),
+                            });
+                        }
+                    }
+                },
             }
-        }
-    ));
+        },
+    );
 }
 
 fn spawn_install_worker(
@@ -979,41 +882,39 @@ fn spawn_install_worker(
         fraction: Some(0.05),
     });
 
-    let (install_tx, install_rx) = async_channel::unbounded::<InstallWorkerEvent>();
     let worker_paths = paths.clone();
     let worker_cancel = install_cancel.clone();
+    let window_weak = window.downgrade();
+    let dialog_weak = dialog.downgrade();
 
-    std::thread::spawn(move || {
-        let result = execute_install(
-            &worker_paths,
-            &request,
-            &session.staging_dir,
-            session.existing_manifest.as_ref(),
-            &worker_cancel,
-            &|progress| {
-                let _ = install_tx.send_blocking(InstallWorkerEvent::Progress(progress));
-            },
-        );
-        let _ = install_tx.send_blocking(InstallWorkerEvent::Finished(result));
-    });
-
-    glib::spawn_future_local(glib::clone!(
-        #[weak]
-        window,
-        #[weak]
-        dialog,
-        async move {
-            while let Ok(event) = install_rx.recv().await {
-                match event {
-                    InstallWorkerEvent::Progress(progress) => {
-                        dialog.set_stage(InstallDialogStage::Installing {
-                            message: progress.message,
-                            fraction: progress.fraction,
-                        });
-                    }
-                    InstallWorkerEvent::Finished(Ok(outcome)) => {
-                        dialog.mark_submitted();
-                        dialog.close();
+    spawn_worker(
+        move |report| {
+            execute_install(
+                &worker_paths,
+                &request,
+                &session.staging_dir,
+                session.existing_manifest.as_ref(),
+                &worker_cancel,
+                &|progress| {
+                    report(progress);
+                },
+            )
+        },
+        move |event| {
+            let Some(dialog) = dialog_weak.upgrade() else {
+                return;
+            };
+            match event {
+                WorkerEvent::Progress(progress) => {
+                    dialog.set_stage(InstallDialogStage::Installing {
+                        message: progress.message,
+                        fraction: progress.fraction,
+                    });
+                }
+                WorkerEvent::Finished(Ok(outcome)) => {
+                    dialog.mark_submitted();
+                    dialog.close();
+                    if let Some(window) = window_weak.upgrade() {
                         window.reload_library();
 
                         let verb = if outcome.was_update {
@@ -1026,49 +927,35 @@ fn spawn_install_worker(
                             None => format!("{verb} {}", outcome.app_name),
                         };
                         window.show_toast(&toast);
-                        break;
-                    }
-                    InstallWorkerEvent::Finished(Err(LooseleafError::Cancelled)) => break,
-                    InstallWorkerEvent::Finished(Err(error)) => {
-                        dialog.set_stage(InstallDialogStage::Error {
-                            title: "Installation Failed".to_owned(),
-                            detail: error.to_string(),
-                        });
-                        break;
                     }
                 }
+                WorkerEvent::Finished(Err(LooseleafError::Cancelled)) => {}
+                WorkerEvent::Finished(Err(error)) => {
+                    dialog.set_stage(InstallDialogStage::Error {
+                        title: "Installation Failed".to_owned(),
+                        detail: error.to_string(),
+                    });
+                }
             }
-        }
-    ));
+        },
+    );
 }
 
-fn build_pattern_filter(name: &str, groups: &[&[&str]]) -> gtk4::FileFilter {
-    let filter = gtk4::FileFilter::new();
-    filter.set_name(Some(name));
-    for patterns in groups {
-        for pattern in *patterns {
-            filter.add_pattern(pattern);
-        }
-    }
-    filter
-}
-
-const fn package_kind_label(kind: ManifestPackageKind) -> &'static str {
-    match kind {
+fn format_app_meta(manifest: &AppManifest) -> String {
+    let kind = match manifest.package_kind {
         ManifestPackageKind::AppImage => "AppImage",
         ManifestPackageKind::AppImageUnpacked => "AppImage (Unpacked)",
         ManifestPackageKind::Directory => "Directory",
         ManifestPackageKind::Binary => "Executable",
-    }
+    };
+    format!("{kind} · {}", format_byte_size(manifest.size_bytes))
 }
 
 fn apply_manifest_icon(image: &gtk4::Image, paths: &LooseleafPaths, manifest: &AppManifest) {
-    if let Some(icon_name) = &manifest.desktop.icon_file_name
-        && let Some(canon_icon) = resolve_managed_icon_path(paths, icon_name)
-        && let Ok(texture) = gdk::Texture::from_file(&gio::File::for_path(&canon_icon))
-    {
-        image.set_paintable(Some(&texture));
-        return;
-    }
-    image.set_icon_name(Some("application-x-executable-symbolic"));
+    let icon_path = manifest
+        .desktop
+        .icon_file_name
+        .as_deref()
+        .and_then(|name| resolve_managed_icon_path(paths, name));
+    set_image_from_path_or_fallback(image, icon_path.as_deref());
 }
