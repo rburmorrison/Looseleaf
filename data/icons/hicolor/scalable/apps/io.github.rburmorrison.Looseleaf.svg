@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="dock-back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c2934"/>
+      <stop offset="100%" stop-color="#17151c"/>
+    </linearGradient>
+    <linearGradient id="dock-front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#45414f"/>
+      <stop offset="60%" stop-color="#312d3a"/>
+      <stop offset="100%" stop-color="#221f29"/>
+    </linearGradient>
+    <linearGradient id="cartridge-body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8ff0a4"/>
+      <stop offset="52%" stop-color="#33d17a"/>
+      <stop offset="100%" stop-color="#1e8755"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Ground shadow -->
+  <rect x="16" y="106" width="96" height="12" rx="6" fill="#000000" fill-opacity="0.32"/>
+
+  <!-- Obsidian dock rear housing -->
+  <rect x="14" y="42" width="100" height="70" rx="16" fill="url(#dock-back)" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
+  <rect x="20" y="47" width="88" height="30" rx="8" fill="#0d0c11"/>
+
+  <!-- Emerald-mint cartridge -->
+  <g>
+    <rect x="28" y="15" width="72" height="58" rx="10" fill="#000000" fill-opacity="0.40" transform="translate(0, 3)"/>
+    <rect x="28" y="13" width="72" height="58" rx="10" fill="url(#cartridge-body)"/>
+    <path d="M 38 14.5 L 90 14.5" stroke="#ffffff" stroke-opacity="0.62" stroke-width="1.5" stroke-linecap="round"/>
+    <rect x="46" y="19" width="36" height="3.5" rx="1.75" fill="#135436" fill-opacity="0.42"/>
+    <g transform="translate(64, 43)">
+      <path d="M -13 12 C -15 -3, -2 -15, 15 -14 C 14 3, 2 14, -13 12 Z" fill="#ffffff"/>
+      <path d="M -14 13 C -5 4, 3 -3, 11 -11" fill="none" stroke="#1b7f50" stroke-width="2.2" stroke-linecap="round"/>
+    </g>
+  </g>
+
+  <!-- Dock 3D bottom lip -->
+  <path d="M 14 68 Q 14 60 22 60 L 38 60 L 44 67 L 84 67 L 90 60 L 106 60 Q 114 60 114 68 L 114 98 Q 114 114 98 114 L 30 114 Q 14 114 14 98 Z" fill="#141219"/>
+
+  <!-- Front obsidian dock chassis -->
+  <path d="M 14 66 Q 14 58 22 58 L 38 58 L 44 65 L 84 65 L 90 58 L 106 58 Q 114 58 114 66 L 114 95 Q 114 110 99 110 L 29 110 Q 14 110 14 95 Z" fill="url(#dock-front)" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1"/>
+
+  <!-- Glowing mint inner groove highlight -->
+  <path d="M 44 66.5 L 84 66.5" stroke="#57e389" stroke-opacity="0.58" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Downward snap chevron -->
+  <path d="M 55 83 L 64 92 L 73 83" fill="none" stroke="#57e389" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

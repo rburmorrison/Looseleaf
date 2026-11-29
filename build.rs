@@ -9,6 +9,8 @@ fn main() {
         "data/resources/ui/window.ui",
         "data/resources/ui/install_dialog.ui",
         "data/resources/style.css",
+        "data/icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg",
+        "data/icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -20,6 +22,7 @@ fn main() {
 
     let status = Command::new("glib-compile-resources")
         .arg("--sourcedir=data/resources")
+        .arg("--sourcedir=data")
         .arg("--target")
         .arg(&target_path)
         .arg(manifest_path)

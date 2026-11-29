@@ -15,6 +15,13 @@ pub const INSTALL_DIALOG_TEMPLATE_RESOURCE_PATH: &str =
 /// Resource URI path for the application stylesheet.
 pub const STYLE_RESOURCE_PATH: &str = "/io/github/rburmorrison/Looseleaf/style.css";
 
+/// Resource URI path for the scalable full-color application icon.
+pub const APP_ICON_RESOURCE_PATH: &str =
+    "/io/github/rburmorrison/Looseleaf/icons/scalable/apps/io.github.rburmorrison.Looseleaf.svg";
+
+/// Resource URI path for the monochrome symbolic application icon.
+pub const APP_SYMBOLIC_ICON_RESOURCE_PATH: &str = "/io/github/rburmorrison/Looseleaf/icons/scalable/apps/io.github.rburmorrison.Looseleaf-symbolic.svg";
+
 static RESOURCE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/looseleaf.gresource"));
 static REGISTER_ONCE: Once = Once::new();
 
@@ -71,5 +78,21 @@ mod tests {
         let style_css = std::str::from_utf8(style_data.as_ref())
             .expect("Application stylesheet should be valid UTF-8");
         assert!(style_css.contains(".drop-overlay-card"));
+
+        let icon_data =
+            gio::resources_lookup_data(APP_ICON_RESOURCE_PATH, gio::ResourceLookupFlags::NONE)
+                .expect("Scalable application icon should be present in registered GResource");
+        let icon_svg = std::str::from_utf8(icon_data.as_ref())
+            .expect("Scalable application icon should be valid UTF-8");
+        assert!(icon_svg.contains("<svg"));
+
+        let symbolic_icon_data = gio::resources_lookup_data(
+            APP_SYMBOLIC_ICON_RESOURCE_PATH,
+            gio::ResourceLookupFlags::NONE,
+        )
+        .expect("Symbolic application icon should be present in registered GResource");
+        let symbolic_icon_svg = std::str::from_utf8(symbolic_icon_data.as_ref())
+            .expect("Symbolic application icon should be valid UTF-8");
+        assert!(symbolic_icon_svg.contains("<svg"));
     }
 }

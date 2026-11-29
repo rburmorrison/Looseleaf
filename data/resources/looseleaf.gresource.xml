@@ -4,5 +4,7 @@
     <file preprocess="xml-stripblanks">ui/window.ui</file>
     <file preprocess="xml-stripblanks">ui/install_dialog.ui</file>
     <file>style.css</file>
+    <file alias="icons/scalable/apps/io.github.rburmorrison.Looseleaf.svg" preprocess="xml-stripblanks">icons/hicolor/scalable/apps/io.github.rburmorrison.Looseleaf.svg</file>
+    <file alias="icons/scalable/apps/io.github.rburmorrison.Looseleaf-symbolic.svg" preprocess="xml-stripblanks">icons/hicolor/symbolic/apps/io.github.rburmorrison.Looseleaf-symbolic.svg</file>
   </gresource>
 </gresources>

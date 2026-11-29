@@ -17,6 +17,7 @@ pub fn run_application() -> glib::ExitCode {
     register_application_actions(&application);
     application.set_accels_for_action("app.quit", &["<Control>q"]);
     application.connect_startup(|_| {
+        gtk4::Window::set_default_icon_name(APP_ID);
         load_application_css();
         if let Ok(paths) = LooseleafPaths::from_xdg() {
             sweep_stale_staging(&paths);
